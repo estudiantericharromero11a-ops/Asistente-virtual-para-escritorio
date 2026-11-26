@@ -1,0 +1,80 @@
+# `modules/IA_module`
+
+El paquete ofrece capacidades conversacionales a través del contrato del Core.
+`IAModule` mantiene un `ContextoChat`, inicia Ollama cuando hace falta y
+expone acciones de bienvenida, conversación y nueva conversación. Los módulos
+de apoyo seleccionan personalidad y longitud de respuesta, y detectan
+solicitudes de música o búsqueda en YouTube.
+
+## Inicio y ciclo de vida
+
+El Core debe llamar `start()` antes de `handle()`. El adaptador intenta
+conectarse con el servidor local de Ollama o iniciarlo, y luego crea el
+contexto. Si falla la creación del contexto, intenta detener el proceso de
+Ollama que inició antes de propagar el error. `stop()` cierra únicamente el
+proceso que este adaptador inició y descarta el contexto.
+
+Las operaciones son síncronas y no hay protección de concurrencia en el
+contexto. No se garantiza seguridad entre hilos ni serialización de llamadas
+simultáneas.
+
+## Acciones del adaptador
+
+| Acción | Entrada | Resultado |
+| --- | --- | --- |
+| `welcome` | Sin campos requeridos | `{"text": str}` con el mensaje inicial |
+| `new_chat` | Sin campos requeridos | `{"text": str}`; sustituye el contexto al generar correctamente el saludo |
+| `chat` | `payload["text"]` debe ser `str` | Respuesta conversacional como `{"text": str}` o intención externa como `{"intent": str, "query": str}` |
+| `stop` | Sin campos requeridos | `{"text": "Conversación detenida"}` y activa la cancelación |
+
+Durante una respuesta conversacional, el adaptador emite eventos `chat.chunk`
+con `{"text": fragmento}` y luego devuelve el texto acumulado. Si detecta una
+intención multimedia, emite `music.play` o `youtube.search`, ambos con
+`{"query": consulta}`, y devuelve `intent` y `query`; en ese caso no emite
+fragmentos de chat. Si no se entrega callback de eventos, el procesamiento
+continúa y la respuesta sigue acumulándose, pero los eventos no se consumen.
+El proceso también informa las etapas de análisis, generación y finalización
+en la consola mediante el [formato común de procesos](../../core/process_log.md).
+
+Los identificadores actuales son `module_id = "ia"` y los nombres de evento
+`chat.chunk`, `music.play` y `youtube.search`. Son cadenas sensibles a
+mayúsculas. El lanzador espera exactamente estos nombres y payloads.
+
+## Errores
+
+- `RuntimeError` si se llama a `handle` antes de iniciar el contexto.
+- `ValueError` si `chat` no recibe texto de tipo `str` o si la acción no está
+  soportada.
+- Errores de Ollama, del callback o del proceso externo se propagan; el
+  adaptador no los transforma en una respuesta exitosa.
+- Un fallo al preparar el contexto propaga el error original; si también falla
+  el cierre de Ollama, propaga un `ExceptionGroup`.
+
+## Archivos
+
+- [Adaptador `IAModule`](adapter.md)
+- [Contexto conversacional](chat_context.md)
+- [Clasificador de intención multimedia](intent_classifier.md)
+- [Puente de compatibilidad](main.md)
+- [Gestión del servidor Ollama](ollama_server.md)
+- [Perfiles de personalidad](personality.md)
+- [Política de extensión de respuesta](response_policy.md)
+- [Control de cancelación](stop_control.md)
+
+## Ejemplo mínimo
+
+```python
+from core.contracts import ModuleRequest
+from modules.IA_module.adapter import IAModule
+
+module = IAModule()
+module.start()
+try:
+    response = module.handle(ModuleRequest("welcome"), emit=None)
+    print(response.payload["text"])
+finally:
+    module.stop()
+```
+
+En la aplicación, se recomienda que el Core gestione el ciclo de vida y el
+despacho; la llamada directa se muestra para ilustrar el contrato.
