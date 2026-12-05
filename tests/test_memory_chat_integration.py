@@ -67,6 +67,23 @@ class MemoryChatIntegrationTests(unittest.TestCase):
         )
 
     @patch("modules.IA_module.chat_context.chat_ollama")
+    def test_chat_context_explains_music_memory_and_personality_commands(
+        self,
+        chat_ollama: Mock,
+    ) -> None:
+        chat_ollama.return_value = iter(
+            [{"message": {"content": "Puedes usar /queue."}}]
+        )
+        context = ContextoChat()
+
+        context.responder("¿Cómo agrego música a la cola?", lambda _text: None)
+
+        system_prompt = chat_ollama.call_args.kwargs["messages"][0]["content"]
+        self.assertIn("/queue <canción>", system_prompt)
+        self.assertIn("/memoria recordar <dato>", system_prompt)
+        self.assertIn("/persona <estilo>", system_prompt)
+
+    @patch("modules.IA_module.chat_context.chat_ollama")
     def test_chat_uses_the_selected_conversation_model(
         self,
         chat_ollama: Mock,
@@ -113,8 +130,8 @@ class MemoryChatIntegrationTests(unittest.TestCase):
                 return_value=None,
             ),
             patch(
-                "modules.IA_module.adapter.detectar_intencion_media",
-                return_value=None,
+                "modules.IA_module.adapter.detectar_intenciones_media",
+                return_value=(),
             ),
             patch(
                 "modules.IA_module.chat_context.chat_ollama",

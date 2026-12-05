@@ -1,37 +1,50 @@
-# `modules/music_module/adapter.py` — adaptador `MusicModule`
+# `modules/music_module/music_controller.py` — `ThaniaMusicController`
 
-`MusicModule` implementa el contrato del Core y tiene el identificador
-`musica`. Usa `yt_dlp` para buscar y `webbrowser` para abrir el resultado.
+`ThaniaMusicController` implementa el contrato del Core con el identificador
+`musica`. `adapter.py` exporta `MusicModule` como alias público de la clase.
+`YouTubePlayer` busca canciones con YouTube Data API v3 y muestra el iframe
+oficial en una ventana compacta de WebView.
 
-## Ciclo de vida
+## Ciclo de vida y concurrencia
 
-`start()` no abre conexiones ni prepara recursos persistentes; solo registra
-que el módulo está listo. `stop()` registra el cierre. El Core debe llamar
-`start()` antes del despacho. El módulo no mantiene estado propio entre
-solicitudes y no necesita que `stop()` libere recursos adquiridos durante
-`handle`.
+El Core llama `start()` antes de despachar solicitudes. El WebView se crea de
+forma diferida al procesar la primera búsqueda. `stop()` cierra el reproductor
+y libera sus recursos.
 
-## `handle(request, emit)`
+`play_youtube` consulta hasta cinco resultados de YouTube Data API v3 y prueba
+el siguiente si el iframe rechaza uno; reemplaza la cola pendiente. `enqueue_youtube`
+resuelve búsquedas, videos o playlists en segundo plano. Los elementos de una
+playlist se añaden en orden y la reproducción avanza al terminar el video
+actual. Algunos videos solo permiten reproducción en youtube.com; en ese modo
+el usuario debe usar `skip` porque esa página no informa cuándo termina.
+La búsqueda y apertura de resultados ocurren en hilos daemon y no bloquean el
+chat. Los errores de fondo se registran y notifican mediante el callback de
+estado.
 
-1. Ignora `emit`; este módulo no genera eventos.
-2. Rechaza acciones distintas de `play` con `ValueError`.
-3. Exige que `payload["query"]` sea `str`; de lo contrario, lanza `ValueError`.
-4. Si la consulta está vacía tras `strip()`, devuelve un `ModuleResponse` con
-   un mensaje de ayuda y no realiza búsqueda.
-5. Busca `ytsearch1:<consulta>` con opciones para no descargar el video y
-   suprimir salida informativa.
-6. Elige la primera entrada con forma de diccionario. Si no hay entrada o no
-   tiene un ID de video no vacío, lanza `LookupError`.
-7. Usa el título encontrado o, si no es válido, la consulta como título
-   alternativo; abre la URL del video con reproducción automática solicitada.
-8. Si `webbrowser.open` devuelve `False`, lanza `RuntimeError`. Si devuelve
-   valor verdadero, devuelve un mensaje en `ModuleResponse({"text": ...})`.
+## Acciones
 
-No traduce excepciones de `yt-dlp`, de `webbrowser` ni errores del sistema.
-La URL se construye a partir del ID y se codifica con `quote`; la consulta se
-recorta antes de buscar.
+| Acción | Entrada | Resultado |
+| --- | --- | --- |
+| `play_youtube` | `payload["query"]`: texto, URL o playlist | Reproducción inmediata y reemplazo de la cola |
+| `enqueue_youtube` | `payload["source"]`: texto, URL o playlist; opcional `use_preferences`: booleano | Añade contenido al final; inicia si el reproductor está inactivo |
+| `queue_list` | Sin campos | Muestra los elementos pendientes |
+| `skip` | Sin campos | Salta la reproducción y continúa con la cola |
+| `search_youtube` | `payload["query"]`: título y/o artista | Abre resultados de búsqueda |
+| `pause` | Sin campos | Pausa el video activo |
+| `resume` | Sin campos | Reanuda el video activo |
+| `stop` | Sin campos | Detiene el video activo |
+| `volume` | `payload["level"]`: entero entre 0 y 100 | Cambia el volumen |
+| `duck` | `payload["enabled"]`: booleano | Atenúa al 20% o restaura el volumen previo |
 
-## Concurrencia
+`pause()`, `resume()`, `stop_playback()`, `set_volume()` y `duck_audio()` son
+los métodos públicos de control. `media_control()` acepta `pause`, `resume` o
+`stop`. La cola activa solo vive en memoria. Las preferencias explícitas se
+guardan aparte usando el módulo de memoria y se aplican únicamente a búsquedas
+generales de música.
 
-Las llamadas a búsqueda y navegador son síncronas. La clase no coordina ni
-serializa llamadas simultáneas; el Core tampoco promete seguridad entre hilos.
+## Requisitos
+
+Para YouTube se necesita `pywebview`, Microsoft Edge WebView2 Runtime,
+conexión a internet y la variable de entorno `YOUTUBE_API_KEY` con acceso a
+YouTube Data API v3. La búsqueda usa la API oficial y la reproducción utiliza
+el iframe oficial, sin descargar el stream.

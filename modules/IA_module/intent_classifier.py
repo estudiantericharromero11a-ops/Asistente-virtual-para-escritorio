@@ -1,4 +1,4 @@
-"""Detección semántica y ligera de órdenes de música o búsqueda en YouTube."""
+"""Detección de solicitudes musicales y controles de reproducción."""
 
 import json
 import re
@@ -11,43 +11,110 @@ from modules.model_settings import load_model_preferences
 
 
 _CANDIDATO_MEDIA = re.compile(
-    r"\b(?:musica|cancion|canciones|youtube|videos?|escucha|escuchar|"
-    r"reproduce|reproducir|pon|ponme|poner|coloca|colocar|busca|buscar|"
-    r"suena|toca|play)\b"
+    r"\b(?:pausa|pausar|reanuda|reanudar|continua|continuar|"
+    r"deten|detener|stop|volumen|reproduce|reproducir|pon|ponme|poner|"
+    r"coloca|colocar|busca|buscar|agrega|agregar|anade|anadir|"
+    r"mete|meter|encola|encolar|cola|cancion|musica|mix|playlist|"
+    r"letra|verso|fragmento)\b"
+)
+_ENLACE_YOUTUBE = re.compile(
+    r"(?:https?://)?(?:www\.|m\.|music\.)?"
+    r"(?:youtube\.com|youtu\.be)/[^\s<>]+",
+    re.IGNORECASE,
+)
+_ORDEN_ENCOLAR = re.compile(
+    r"\b(?:pon|poner|coloca|colocar|agrega|agregar|anade|añade|"
+    r"anadir|añadir|mete|meter)"
+    r"\s+(?:en|a)\s+(?:la\s+)?cola(?:\s+de\s+musica)?"
+    r"\s*[:,-]?\s*(.+)$",
+    re.IGNORECASE,
+)
+_VERBO_ORDEN_MUSICAL = (
+    r"pon(?:me)?|poner|coloca(?:r)?|agrega(?:r)?|añade|anade|"
+    r"añadir|anadir|mete(?:r)?|encola(?:r)?|reproduce|reproducir"
+)
+_SEPARADOR_ORDENES_MUSICALES = re.compile(
+    rf"\s+y\s+(?:(?:tambien|también)\s+)?"
+    rf"(?=(?:{_VERBO_ORDEN_MUSICAL})\b)",
+    re.IGNORECASE,
+)
+_INICIO_ORDEN_MUSICAL = re.compile(
+    rf"^\s*(?:(?:tambien|también)\s+)?"
+    rf"(?:{_VERBO_ORDEN_MUSICAL})\b",
+    re.IGNORECASE,
 )
 _FORMATO_INTENCION = {
     "type": "object",
     "properties": {
         "intent": {
             "type": "string",
-            "enum": ["chat", "play_music", "youtube_search"],
+            "enum": [
+                "chat",
+                "play_music",
+                "pause_music",
+                "resume_music",
+                "stop_music",
+                "set_volume",
+            ],
         },
         "query": {"type": "string"},
+        "track": {"type": "string"},
+        "artist": {"type": "string"},
+        "level": {"type": "integer", "minimum": 0, "maximum": 100},
     },
-    "required": ["intent", "query"],
+    "required": ["intent", "query", "track", "artist"],
     "additionalProperties": False,
 }
 _INSTRUCCIONES = (
-    "Clasifica si el usuario pide reproducir música, buscar un video en "
-    "YouTube o conversar. Responde solo con el JSON del esquema.\n"
-    "Para play_music, query debe ser SOLO el nombre de una canción real y su "
-    "artista cuando corresponda. Si no indicó título, elige una canción "
-    "conocida. Nunca repitas el nombre Thania ni la orden del usuario; no "
-    "incluyas letras.\n"
-    "Para youtube_search, query es solo el tema que se buscará.\n"
-    "Para preguntas o comentarios, usa chat y query vacío.\n"
+    "Clasifica solicitudes explícitas de música y controles de reproducción. "
+    "Responde solo con el JSON del esquema. Para play_music, identifica el "
+    "título en track y el artista o banda en artist; conserva la consulta "
+    "completa en query. Si el usuario pega un enlace de YouTube, conserva el "
+    "enlace completo en query. Si pide buscar una canción por una frase de su "
+    "letra, usa la frase literal como query y no inventes título o artista. "
+    "Para pedidos por contexto, referencia, género o estado de ánimo, conserva "
+    "esa descripción como query y deja track/artist vacíos salvo que el "
+    "usuario mencione explícitamente un título o artista. No inventes datos.\n"
+    "Para pause_music, resume_music y stop_music, query, track y artist deben "
+    "ser vacíos. Para set_volume, query, track y artist deben ser vacíos y "
+    "level un entero entre 0 y 100 explícito en el mensaje. Usa estos campos "
+    "solo ante órdenes explícitas.\n"
+    "Para preguntas o comentarios, usa chat y deja query, track y artist "
+    "vacíos. Si pregunta cómo usar una función, responde chat; no conviertas "
+    "una pregunta de instrucciones en una orden de reproducción. Cuando "
+    "combine una petición ajena a la música con una orden de encolar, clasifica "
+    "solo la canción solicitada para la cola.\n"
+    "Ejemplo:\n"
+    "Usuario: coloca staring de tipling rock\n"
+    'JSON: {"intent":"play_music","query":"Staring Tipling Rock",'
+    '"track":"Staring","artist":"Tipling Rock"}\n'
+    "Usuario: pon la canción que dice 'I wanna be your lover'\n"
+    'JSON: {"intent":"play_music","query":"I wanna be your lover",'
+    '"track":"","artist":""}\n'
+    "Usuario: música lo-fi para concentrarme\n"
+    'JSON: {"intent":"play_music","query":"lo-fi para concentrarme",'
+    '"track":"","artist":""}\n'
     "Ejemplos:\n"
-    "Usuario: Thania, pon música\n"
-    'JSON: {"intent":"play_music","query":"Dreams - Fleetwood Mac"}\n'
-    "Usuario: pon música: Viva la Vida de Coldplay\n"
-    'JSON: {"intent":"play_music","query":"Viva la Vida - Coldplay"}\n'
-    "Usuario: coloca animales en YouTube\n"
-    'JSON: {"intent":"youtube_search","query":"animales"}\n'
+    "Usuario: pausa la música\n"
+    'JSON: {"intent":"pause_music","query":"","track":"","artist":""}\n'
+    "Usuario: continúa la música\n"
+    'JSON: {"intent":"resume_music","query":"","track":"","artist":""}\n'
+    "Usuario: detén la reproducción\n"
+    'JSON: {"intent":"stop_music","query":"","track":"","artist":""}\n'
+    "Usuario: pon el volumen al 30 por ciento\n"
+    'JSON: {"intent":"set_volume","query":"","track":"","artist":"",'
+    '"level":30}\n'
     "Usuario: ¿Qué es la música?\n"
-    'JSON: {"intent":"chat","query":""}'
+    'JSON: {"intent":"chat","query":"","track":"","artist":""}'
 )
 
-MediaAction = Literal["play_music", "youtube_search"]
+MediaAction = Literal[
+    "play_music",
+    "pause_music",
+    "resume_music",
+    "stop_music",
+    "set_volume",
+]
 
 
 @dataclass(frozen=True)
@@ -56,6 +123,9 @@ class MediaIntent:
 
     action: MediaAction
     query: str
+    level: int | None = None
+    track: str = ""
+    artist: str = ""
 
 
 def detectar_intencion_media(
@@ -63,10 +133,40 @@ def detectar_intencion_media(
     *,
     model: str | None = None,
 ) -> MediaIntent | None:
-    """Pide al modelo clasificar mensajes que podrían ser órdenes multimedia.
+    """Devuelve la primera intención musical reconocida, si existe."""
+    solicitudes = _separar_ordenes_musicales(texto)
+    return _detectar_intencion_media(solicitudes[0], model=model)
 
-    Los mensajes sin señales de música, reproducción o YouTube omiten esta
-    llamada adicional y continúan directamente por el flujo normal del chat.
+
+def detectar_intenciones_media(
+    texto: str,
+    *,
+    model: str | None = None,
+) -> tuple[MediaIntent, ...]:
+    """Clasifica cada orden musical explícita de un mensaje compuesto."""
+    intenciones: list[MediaIntent] = []
+    solicitudes = _separar_ordenes_musicales(texto)
+    for solicitud in solicitudes:
+        intencion = _detectar_intencion_media(
+            solicitud,
+            model=model,
+            force_source_query=len(solicitudes) > 1,
+        )
+        if intencion is not None:
+            intenciones.append(intencion)
+    return tuple(intenciones)
+
+
+def _detectar_intencion_media(
+    texto: str,
+    *,
+    model: str | None,
+    force_source_query: bool = False,
+) -> MediaIntent | None:
+    """Pide al modelo clasificar mensajes que podrían ser órdenes musicales.
+
+    Los mensajes sin señales de música o controles omiten la llamada adicional
+    y continúan directamente por el flujo normal del chat.
 
     Args:
         texto: Mensaje del usuario que se va a clasificar.
@@ -75,17 +175,34 @@ def detectar_intencion_media(
         ValueError: Si la salida estructurada del modelo no es válida.
 
     Returns:
-        La acción de música/YouTube y su consulta, o ``None`` para el chat normal.
+        La intención musical solicitada, o ``None`` para el chat normal.
     """
     normalizado = _normalizar(texto)
+    enlace = _ENLACE_YOUTUBE.search(texto)
+    if enlace is not None:
+        return MediaIntent(
+            action="play_music",
+            query=enlace.group(0).rstrip(".,;:!?)]}"),
+        )
+    if re.match(r"^(?:como|que|cuales)\b", normalizado.lstrip("¿¡ \t")):
+        return None
     if _CANDIDATO_MEDIA.search(normalizado) is None:
         return None
 
+    solicitud_cola = _ORDEN_ENCOLAR.search(texto)
+    if solicitud_cola is not None:
+        texto_clasificacion = solicitud_cola.group(1).strip()
+    else:
+        texto_clasificacion = _INICIO_ORDEN_MUSICAL.sub(
+            "", texto, count=1
+        ).strip()
+        if not texto_clasificacion:
+            texto_clasificacion = texto
     resultado = chat_ollama(
         model=model or load_model_preferences().classification_model,
         messages=[
             {"role": "system", "content": _INSTRUCCIONES},
-            {"role": "user", "content": texto},
+            {"role": "user", "content": texto_clasificacion},
         ],
         format=_FORMATO_INTENCION,
         options={"temperature": 0, "num_predict": 120, "num_ctx": 2048},
@@ -100,14 +217,65 @@ def detectar_intencion_media(
         raise ValueError("La intención multimedia debe ser un objeto JSON")
     accion = datos.get("intent")
     consulta = datos.get("query")
+    track = datos.get("track", "")
+    artist = datos.get("artist", "")
     if accion == "chat":
         return None
-    if accion not in ("play_music", "youtube_search"):
+    if accion not in (
+        "play_music",
+        "pause_music",
+        "resume_music",
+        "stop_music",
+        "set_volume",
+    ):
         raise ValueError("El modelo devolvió una acción multimedia desconocida")
-    if not isinstance(consulta, str) or not consulta.strip():
-        raise ValueError("El modelo no proporcionó una canción o búsqueda")
+    if not isinstance(consulta, str):
+        raise ValueError("El modelo devolvió una consulta multimedia inválida")
+    if not isinstance(track, str) or not isinstance(artist, str):
+        raise ValueError("El título y el artista deben ser texto")
+    consulta = consulta.strip()
+    track = track.strip()
+    artist = artist.strip()
+    if accion == "play_music":
+        if (force_source_query or solicitud_cola is not None) and not (
+            track and artist
+        ):
+            consulta = texto_clasificacion
+        elif track or artist:
+            consulta = " ".join(part for part in (track, artist) if part)
+        if not consulta:
+            raise ValueError("La búsqueda musical debe incluir título o artista")
+    elif consulta or track or artist:
+        raise ValueError("Los controles multimedia no deben incluir una consulta")
+    level = datos.get("level")
+    if accion == "set_volume":
+        if (
+            not isinstance(level, int)
+            or isinstance(level, bool)
+            or not 0 <= level <= 100
+        ):
+            raise ValueError("El nivel de volumen debe ser un entero entre 0 y 100")
+    else:
+        level = None
 
-    return MediaIntent(action=accion, query=consulta.strip())
+    return MediaIntent(
+        action=accion,
+        query=consulta,
+        level=level,
+        track=track,
+        artist=artist,
+    )
+
+
+def _separar_ordenes_musicales(texto: str) -> tuple[str, ...]:
+    """Separa órdenes unidas por «y» sin dividir títulos o artistas."""
+    solicitudes = tuple(_SEPARADOR_ORDENES_MUSICALES.split(texto.strip()))
+    if len(solicitudes) < 2 or any(
+        _INICIO_ORDEN_MUSICAL.match(solicitud) is None
+        for solicitud in solicitudes
+    ):
+        return (texto,)
+    return solicitudes
 
 
 def _normalizar(texto: str) -> str:

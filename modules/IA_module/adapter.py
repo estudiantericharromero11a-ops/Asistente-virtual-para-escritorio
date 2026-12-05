@@ -18,12 +18,12 @@ from modules.model_settings import (
 
 if __package__:
     from .chat_context import ContextoChat
-    from .intent_classifier import detectar_intencion_media
+    from .intent_classifier import detectar_intenciones_media
     from .ollama_server import detener_ollama, iniciar_ollama
     from .stop_control import ControlGeneracion, es_comando_silencio
 else:
     from modules.IA_module.chat_context import ContextoChat
-    from modules.IA_module.intent_classifier import detectar_intencion_media
+    from modules.IA_module.intent_classifier import detectar_intenciones_media
     from modules.IA_module.ollama_server import detener_ollama, iniciar_ollama
     from modules.IA_module.stop_control import ControlGeneracion, es_comando_silencio
 
@@ -280,42 +280,58 @@ class IAModule:
                     {"intent": "job_search", "query": consulta_empleo}
                 )
 
-            intencion_media = detectar_intencion_media(
+            intenciones_media = detectar_intenciones_media(
                 texto,
                 model=self._model_preferences.classification_model,
             )
             if self._control_generacion.esta_detenida():
                 return ModuleResponse({"text": "Operación detenida."})
-            if intencion_media is not None:
-                evento = (
-                    "music.play"
-                    if intencion_media.action == "play_music"
-                    else "youtube.search"
+            if intenciones_media:
+                eventos_media = {
+                    "play_music": "music.enqueue_youtube",
+                    "pause_music": "music.pause",
+                    "resume_music": "music.resume",
+                    "stop_music": "music.stop",
+                    "set_volume": "music.volume",
+                }
+                consulta_media = " y ".join(
+                    intencion.query for intencion in intenciones_media
                 )
                 self._contexto.registrar_accion_externa(
                     texto,
-                    intencion_media.action,
-                    intencion_media.query,
+                    intenciones_media[0].action,
+                    consulta_media,
                 )
                 print_stage(2, 3, "Ejecutando la acción solicitada")
                 log_process(
                     "ia.adapter",
-                    f"Intención detectada: {intencion_media.action}",
+                    f"Intenciones detectadas: "
+                    f"{', '.join(i.action for i in intenciones_media)}",
                     status="OK",
                 )
                 if emit is not None:
-                    emit(
-                        ModuleEvent(
-                            source=self.module_id,
-                            name=evento,
-                            payload={"query": intencion_media.query},
+                    for intencion_media in intenciones_media:
+                        payload = {}
+                        if intencion_media.action == "set_volume":
+                            payload = {"level": intencion_media.level}
+                        elif intencion_media.action == "play_music":
+                            payload = {
+                                "query": intencion_media.query,
+                                "track": intencion_media.track,
+                                "artist": intencion_media.artist,
+                            }
+                        emit(
+                            ModuleEvent(
+                                source=self.module_id,
+                                name=eventos_media[intencion_media.action],
+                                payload=payload,
+                            )
                         )
-                    )
                 print_stage(3, 3, "Acción enviada al módulo correspondiente")
                 return ModuleResponse(
                     {
-                        "intent": intencion_media.action,
-                        "query": intencion_media.query,
+                        "intent": intenciones_media[0].action,
+                        "query": consulta_media,
                     }
                 )
 

@@ -114,6 +114,8 @@ class ModelSettingsDialog:
         ).pack(side=tk.RIGHT)
 
         self.refresh_models(show_errors=False)
+        self.window.after_idle(self.window.lift)
+        self.window.after_idle(self.window.focus_force)
 
     def refresh_models(self, *, show_errors: bool = True) -> None:
         """Consulta Ollama y refresca las opciones de cada función."""

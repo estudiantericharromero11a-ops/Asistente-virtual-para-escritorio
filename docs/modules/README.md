@@ -7,7 +7,7 @@ e interfaz.
   intención, Ollama, personalidad, memoria recuperada y política de respuesta.
 - [memory_module](memory_module/README.md): recuerdos explícitos y búsqueda
   semántica local con SQLite y Ollama.
-- [music_module](music_module/README.md): paquete y adaptador para YouTube.
+- [music_module](music_module/README.md): búsqueda y reproducción musical en YouTube.
 - [job_module](job_module/README.md): búsqueda, perfil local y análisis de
   ofertas con Ollama.
 - [Interfaz](interface/README.md): preferencias visuales y personalización de

@@ -25,8 +25,7 @@ Actualmente disponible:
 - Ajuste automático de la extensión de las respuestas.
 - Nuevas conversaciones y cancelación de la generación.
 - Copiado del historial al portapapeles.
-- Detección de órdenes para reproducir música o buscar en YouTube.
-- Apertura del primer resultado encontrado en el navegador.
+- Búsqueda y reproducción de música mediante el reproductor oficial de YouTube.
 - Búsqueda de vacantes en Get on Board y Computrabajo Colombia.
 - Clasificación local de stack, seniority, salario y señales de riesgo laboral.
 - Perfil laboral y ofertas guardados localmente en SQLite.
@@ -41,9 +40,8 @@ Capacidades mostradas en la interfaz pero todavía no implementadas:
 - Configuración de parámetros.
 - Documentos y métricas.
 
-> THANIA usa recursos locales, pero el uso de YouTube abre el navegador y
-> requiere conexión a Internet. Ollama debe tener disponible el modelo
-> conversacional; la memoria semántica requiere además el modelo de embeddings.
+> Ollama debe tener disponible el modelo conversacional; la memoria semántica
+> requiere además el modelo de embeddings.
 
 ## Características
 
@@ -100,18 +98,30 @@ de reiniciar; `/memoria reindexar` permite regenerarlos manualmente. El selector
 comprueba la capacidad de embeddings de Ollama, pero no estima el ajuste en RAM
 o VRAM.
 
-### Música y YouTube
+### Música desde YouTube
 
-Cuando el usuario solicita reproducir música o buscar un video, THANIA
-clasifica la intención y delega la operación al módulo de música. El módulo
-usa `yt-dlp` para obtener el primer resultado y abre su reproducción en el
-navegador predeterminado.
+Para buscar canciones en YouTube, activa **YouTube Data API v3** en Google
+Cloud y crea una clave de API. En THANIA, abre **Configurar YouTube** en la
+sección **Música** de **Ajustes de interfaz**, pega la clave y pulsa
+**Guardar**. La aplicación la guarda en
+`.env` en la raíz del proyecto; el campo se limpia después de guardar y la
+clave no se vuelve a mostrar. Se aplica al instante, sin reiniciar. Desde el
+chat puedes pedir, por ejemplo, «pon Staring de Tipling Rock». Se abre el mini
+reproductor oficial de YouTube con sus controles y recomendaciones; se
+requiere conexión a Internet y Microsoft Edge WebView2 Runtime. El botón
+**Buscar en YouTube** abre una ventana integrada con los resultados de la
+última canción detectada; selecciona un resultado para reproducirlo. Si es la
+misma consulta que acaba de reproducirse, se reutilizan los resultados y se
+evita una segunda llamada a la API.
 
-Ejemplos:
+Si solicitas música sin tener una clave, THANIA muestra los pasos en el chat y
+abre una guía con accesos a Google Cloud y el campo protegido para pegarla.
+La guía usa la paleta y tipografía elegidas en **Ajustes de interfaz**. Después
+de guardarla, vuelve a pedir la canción.
 
-- `Pon Viva la Vida de Coldplay`
-- `Busca tutoriales de Python en YouTube`
-- `Reproduce música de Fleetwood Mac`
+La clave solo se usa para consultar YouTube Data API. No compartas el archivo
+`.env` ni la clave. Consulta la [guía del módulo de música](docs/modules/music_module/README.md)
+para los detalles de configuración y errores.
 
 ### Arquitectura modular
 
@@ -135,11 +145,11 @@ visibles o llamadas a otros módulos.
 
 - Python
 - Tkinter
+- YouTube Data API v3 y pywebview para el reproductor musical oficial
 - Ollama
 - Ollama con modelos locales seleccionables desde la interfaz
 - Modelo de embeddings local (memoria semántica, opcional)
 - `ollama` para integración con el servidor local
-- `yt-dlp` para búsqueda de resultados de YouTube
 - `requests` para comprobar el servidor local
 
 ## Requisitos
@@ -147,9 +157,7 @@ visibles o llamadas a otros módulos.
 - Windows recomendado para la configuración y scripts incluidos.
 - Python 3.10 o superior.
 - Ollama instalado y disponible desde la terminal.
-- Conexión a Internet para obtener o actualizar el modelo y para reproducir
-  contenido de YouTube.
-- Navegador predeterminado configurado.
+- Conexión a Internet para obtener o actualizar el modelo.
 
 ## Instalación
 
@@ -207,8 +215,9 @@ Desde la raíz del proyecto, con el entorno virtual activo:
 python main.py
 ```
 
-La aplicación abre una ventana de chat. Al iniciar, THANIA solicita el saludo
-de bienvenida al módulo de IA y registra las etapas de arranque en la consola.
+La ventana de chat aparece de inmediato mientras THANIA inicia Ollama y prepara
+el saludo de bienvenida en segundo plano. El chat se habilita cuando termina la
+carga; si el inicio falla, la ventana muestra el error.
 
 ## Uso
 
@@ -244,7 +253,7 @@ modules/
   job_module/
     búsqueda laboral, perfil y análisis de ofertas
   music_module/
-    búsqueda y reproducción en YouTube
+    búsqueda y reproducción musical en YouTube
   interface/
     interfaz gráfica con Tkinter
   model_settings.py
@@ -284,7 +293,7 @@ La documentación técnica se encuentra en [`docs/README.md`](docs/README.md):
 - Las operaciones principales son síncronas dentro de sus módulos.
 - La interfaz puede realizar cambios visuales desde el hilo principal y tiene
   todavía funciones deshabilitadas.
-- Requiere una conexión de Internet para descargar el modelo y usar YouTube.
+- Requiere una conexión de Internet para descargar el modelo.
 
 ## Desarrollo futuro
 
@@ -300,6 +309,29 @@ Posibles líneas de evolución:
 - Empaquetado como aplicación ejecutable.
 - Preparación para Linux y macOS.
 - Mejor gestión de errores y recuperación ante fallos de Ollama o Internet.
+
+### Registro temporal de mejoras — 05/12/2026
+
+Pendientes identificados en la revisión general:
+
+- [ ] **Empleos:** decidir si se reactiva el módulo en la aplicación o si se
+  mantiene deshabilitado; validar los scrapers antes de habilitarlo.
+- [ ] **IA:** limitar o resumir el historial de chat y medir la latencia de
+  clasificación y respuesta.
+- [ ] **Memoria:** definir controles de privacidad y añadir opciones de
+  exportación y borrado completo de recuerdos.
+- [ ] **Música:** evaluar persistencia opcional de la cola y mejorar los
+  mensajes ante errores de YouTube o límites de API.
+- [ ] **Core:** definir y probar garantías de concurrencia y cancelación entre
+  módulos.
+- [ ] **Interfaz:** ampliar pruebas de accesibilidad y ventanas; separar
+  responsabilidades conforme crezcan las funciones.
+- [ ] **Pruebas:** añadir pruebas de aceptación opcionales con Ollama y YouTube
+  reales, sin hacer depender de la red la suite normal.
+
+> Registro temporal: al implementar o modificar un pendiente, actualiza esta
+> lista y elimina el punto cuando quede resuelto. Cuando no queden puntos,
+> elimina esta sección.
 
 ## Licencia
 

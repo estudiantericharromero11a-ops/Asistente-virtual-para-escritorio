@@ -41,7 +41,26 @@ class ContextoChat:
                 "content": (
                     "Eres Thania, una asistente de inteligencia artificial "
                     "que responde en español. Sé transparente: no afirmes "
-                    "ser una persona humana ni tener emociones reales."
+                    "ser una persona humana ni tener emociones reales.\n\n"
+                    "Conoces estas funciones y sus comandos:\n"
+                    "- Música: las peticiones naturales como 'pon <canción>' "
+                    "se reproducen o se agregan a la cola; para agregar una "
+                    "canción explícitamente, usa 'añade <canción> a la cola'. "
+                    "También existen /play <canción>, /queue <canción>, "
+                    "/queue para ver la cola, /skip para saltar y /music "
+                    "prefer <artistas o estilos> para guardar preferencias.\n"
+                    "- Memoria: /memoria recordar <dato>, /memoria buscar "
+                    "<consulta>, /memoria listar, /memoria borrar <id> y "
+                    "/memoria reindexar. Solo se guardan datos cuando el "
+                    "usuario lo pide explícitamente.\n"
+                    "- Personalidad: /persona muestra los estilos disponibles; "
+                    "/persona <estilo> fija uno y /persona auto vuelve al "
+                    "cambio automático. Los estilos incluyen cálida, feliz, "
+                    "sarcástica, empática, juguetona, formal, serena, neutral "
+                    "y curiosa.\n"
+                    "Si preguntan cómo usar una función, explica el comando "
+                    "correcto con un ejemplo; no ejecutes nada hasta que el "
+                    "usuario lo solicite."
                 ),
             }
         ]
@@ -172,12 +191,10 @@ class ContextoChat:
         Returns:
             None.
         """
-        if accion in ("play_music", "youtube_search"):
-            resumen = f"Envié a YouTube la consulta: {consulta}."
-        elif accion == "job_search":
+        if accion == "job_search":
             resumen = f"Busqué ofertas de empleo para: {consulta}."
         else:
-            resumen = f"Ejecuté la acción {accion} con la consulta: {consulta}."
+            resumen = f"Ejecuté la acción {accion}."
         self.historial.extend(
             (
                 {"role": "user", "content": texto},

@@ -5,8 +5,13 @@ El paquete ofrece capacidades conversacionales a través del contrato del Core.
 expone acciones de bienvenida, conversación y nueva conversación. Puede
 recibir una instancia de `MemoryModule` y un despachador para enrutar comandos
 y búsquedas de contexto por el Core. Los módulos de apoyo seleccionan
-personalidad y longitud de respuesta, y detectan solicitudes de música o
-búsqueda en YouTube.
+personalidad y longitud de respuesta, y detectan controles explícitos de
+reproducción musical.
+
+Al responder preguntas informativas, el contexto del chat describe los comandos
+disponibles para música, memoria y personalidad. Las preguntas sobre cómo
+encolar canciones se mantienen en el flujo conversacional en lugar de tratarse
+como órdenes de reproducción.
 
 Los modelos se configuran por función desde **Modelos de IA** en la interfaz:
 conversación, clasificación de intenciones/ofertas y embeddings. El selector
@@ -37,17 +42,18 @@ simultáneas.
 | `stop` | Sin campos requeridos | `{"text": "Conversación detenida"}` y activa la cancelación |
 
 Durante una respuesta conversacional, el adaptador emite eventos `chat.chunk`
-con `{"text": fragmento}` y luego devuelve el texto acumulado. Si detecta una
-intención multimedia, emite `music.play` o `youtube.search`, ambos con
-`{"query": consulta}`, y devuelve `intent` y `query`; en ese caso no emite
-fragmentos de chat. Si no se entrega callback de eventos, el procesamiento
-continúa y la respuesta sigue acumulándose, pero los eventos no se consumen.
+con `{"text": fragmento}` y luego devuelve el texto acumulado. Si detecta un control de reproducción musical, emite `music.pause`,
+`music.resume` o `music.stop` sin payload. `music.volume` incluye el nivel
+solicitado en `{"level": int}`. En estos casos no emite fragmentos de chat. Si
+no se entrega callback de eventos, el procesamiento continúa y los eventos no
+se consumen.
 El proceso también informa las etapas de análisis, generación y finalización
 en la consola mediante el [formato común de procesos](../../core/process_log.md).
 
 Los identificadores actuales son `module_id = "ia"` y los nombres de evento
-`chat.chunk`, `music.play` y `youtube.search`. Son cadenas sensibles a
-mayúsculas. El lanzador espera exactamente estos nombres y payloads.
+`chat.chunk`, `music.pause`, `music.resume`, `music.stop` y `music.volume`. Son
+cadenas sensibles a mayúsculas. El lanzador espera exactamente estos nombres
+y payloads.
 
 ## Errores
 

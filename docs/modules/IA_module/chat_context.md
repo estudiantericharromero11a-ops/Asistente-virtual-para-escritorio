@@ -42,8 +42,8 @@ silencio, termina el bucle y intenta cerrar el iterador de Ollama.
 
 `registrar_accion_externa(texto, accion, consulta)` añade la solicitud del
 usuario y un resumen de la acción al historial; no ejecuta la acción externa.
-El resumen distingue entre búsquedas laborales, música/YouTube y otras
-acciones externas.
+El resumen distingue entre búsquedas laborales, controles de reproducción musical y
+otras acciones externas.
 
 ## Preparación del prompt y personalidad
 

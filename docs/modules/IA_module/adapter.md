@@ -32,9 +32,11 @@ Todas las acciones requieren contexto iniciado. Si no existe, se lanza
   Si el texto empieza con `/memoria`, lo delega por el despachador de Core al
   módulo de memoria y emite el resultado como `chat.chunk`. En ausencia de un
   despachador, conserva compatibilidad con el acceso directo configurado.
-  Si se detecta una intención multimedia, registra la acción en el historial,
-  emite `music.play` para `play_music` o `youtube.search` para
-  `youtube_search`, y devuelve `intent` y `query`. Si no, transmite cada
+  Si se detectan peticiones de música, registra la acción en el historial y
+  emite un `music.enqueue_youtube` con `query`, `track` y `artist` por cada
+  orden explícita para conservar su secuencia en la cola. Los controles
+  emiten `music.pause`, `music.resume`, `music.stop` o `music.volume`; el
+  evento de volumen lleva `level`. Si no se detecta una acción, transmite cada
   fragmento como `chat.chunk` con un campo `text`, acumula los fragmentos y
   devuelve la respuesta completa como `text`.
 - `stop`: activa el control de cancelación compartido y devuelve

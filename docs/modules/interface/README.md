@@ -26,6 +26,19 @@ desactivar la memoria semántica sin borrar los recuerdos almacenados. El
 selector valida la capacidad de embeddings declarada por Ollama, pero no
 estima la RAM o VRAM disponible en el equipo.
 
+La sección **Música** de **Ajustes de interfaz** ofrece **Configurar YouTube**
+para guardar, reemplazar o borrar la clave de YouTube Data API v3. La clave se
+conserva en `.env` en la raíz del proyecto, el campo se limpia al guardarla y
+el valor existente nunca se muestra en pantalla. El cambio se aplica sin
+reiniciar y el archivo `.env` está excluido de Git.
+Si se solicita música sin una clave configurada, THANIA abre esta ventana con
+pasos para activar YouTube Data API v3 y crear la clave. Los colores y la
+tipografía siguen las preferencias activas de la interfaz.
+
+El botón **Buscar en YouTube** abre en el WebView integrado los resultados de
+la última canción detectada en el chat. Al seleccionar un resultado, el
+reproductor oficial comienza a reproducirlo.
+
 Los cambios se aplican al instante, incluidos los mensajes ya visibles, y se
 guardan con las opciones de texto en
 `%APPDATA%/THANIA/interface.json` en Windows. Si `APPDATA` no está disponible,

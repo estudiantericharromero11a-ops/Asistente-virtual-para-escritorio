@@ -3,7 +3,7 @@
 import queue
 import threading
 import tkinter as tk
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from tkinter import colorchooser, font as tkfont, messagebox, ttk
 
@@ -14,6 +14,10 @@ from modules.interface.settings import (
     save_settings,
 )
 from modules.interface.model_settings_dialog import ModelSettingsDialog
+from modules.interface.youtube_settings_dialog import (
+    YOUTUBE_API_KEY_GUIDE,
+    YouTubeSettingsDialog,
+)
 from modules.interface.theme import (
     COLOR_LABELS,
     DEFAULT_COLORS,
@@ -63,6 +67,11 @@ class ChatUI:
         detener_generacion: Callable[[], object] | None = None,
         iniciar_generacion: Callable[[], object] | None = None,
         model_preferences: ModelPreferences | None = None,
+        save_youtube_api_key: Callable[[str | None], None] | None = None,
+        youtube_api_key_is_configured: Callable[[], bool] | None = None,
+        open_youtube_search: Callable[[], str] | None = None,
+        on_theme_change: Callable[[Mapping[str, str]], None] | None = None,
+        inicializando: bool = False,
     ) -> None:
         """Crea la ventana, sus controles y la conversación inicial.
 
@@ -76,6 +85,11 @@ class ChatUI:
             detener_generacion: Callback que cancela la respuesta activa.
             iniciar_generacion: Callback que prepara la cancelación para una
                 nueva solicitud.
+            save_youtube_api_key: Callback que persiste o borra la clave de YouTube.
+            youtube_api_key_is_configured: Comprueba si hay una clave guardada.
+            open_youtube_search: Abre resultados para la última canción del chat.
+            on_theme_change: Sincroniza el tema con otras ventanas de THANIA.
+            inicializando: Deshabilita el chat mientras se preparan los servicios.
 
         Returns:
             None.
@@ -86,9 +100,14 @@ class ChatUI:
         self.detener_generacion = detener_generacion
         self.iniciar_generacion = iniciar_generacion
         self.model_preferences = model_preferences or load_model_preferences()
+        self.save_youtube_api_key = save_youtube_api_key
+        self.youtube_api_key_is_configured = youtube_api_key_is_configured
+        self.open_youtube_search = open_youtube_search
+        self.on_theme_change = on_theme_change
         self._active_chat_model = self.model_preferences.chat_model
         self.cola: queue.Queue[tuple[str, object]] = queue.Queue()
         self.ocupado = False
+        self._notificaciones_pendientes: list[str] = []
         self._mensajes: list[dict[str, str]] = []
         self._mensajes_visuales: list[tuple[str, tk.Label]] = []
         self._texto_respuesta = ""
@@ -96,6 +115,7 @@ class ChatUI:
         self._placeholder_activo = True
         self._generacion_cancelada = False
         self._cerrando = False
+        self._iniciando = inicializando
         self._worker: threading.Thread | None = None
         self.preferencias = load_settings()
         self.tema = Theme(self.preferencias)
@@ -113,6 +133,7 @@ class ChatUI:
         self._fuentes: dict[tuple[int, str, str, bool, bool], tkfont.Font] = {}
         self._ventana_ajustes: tk.Toplevel | None = None
         self._dialogo_modelos: ModelSettingsDialog | None = None
+        self._dialogo_youtube: YouTubeSettingsDialog | None = None
         self._muestras_color: dict[str, tk.Frame] = {}
         self._selector_paleta: tk.Menubutton | None = None
         self._selector_fuente: ttk.Combobox | None = None
@@ -147,7 +168,13 @@ class ChatUI:
         if mensaje_inicial:
             self._agregar_mensaje("assistant", mensaje_inicial)
 
-        root.after(100, self.entrada.focus_set)
+        root.after_idle(root.deiconify)
+        root.after_idle(root.lift)
+        root.after_idle(root.focus_force)
+        if self._iniciando:
+            self.entrada.configure(state=tk.DISABLED)
+        else:
+            root.after(100, self.entrada.focus_set)
         self.revisar_cola()
 
     def _crear_distribucion(self) -> None:
@@ -236,6 +263,22 @@ class ChatUI:
             pady=9,
         )
         self.boton_modelos.pack(
+            side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 0)
+        )
+
+        self.boton_buscar_youtube = self._crear_boton(
+            self.lateral,
+            "♫   Buscar en YouTube",
+            self._buscar_ultima_cancion_youtube,
+            bg=_COLORES["sidebar"],
+            fg=_COLORES["muted"],
+            active_bg=_COLORES["surface_alt"],
+            font=(_FUENTE, 9),
+            anchor="w",
+            padx=10,
+            pady=9,
+        )
+        self.boton_buscar_youtube.pack(
             side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 0)
         )
 
@@ -589,6 +632,8 @@ class ChatUI:
     def apply_theme(self) -> None:
         """Aplica los tokens actuales a widgets, mensajes y ajustes."""
         self.tema = Theme(self.preferencias)
+        if self.on_theme_change is not None:
+            self.on_theme_change(self.tema.colors)
         self._aplicar_estilos_color()
         self._aplicar_fuentes()
         self._actualizar_estilo_ttk()
@@ -647,6 +692,19 @@ class ChatUI:
                 underline=subrayado,
                 overstrike=tachado,
             )
+        self._actualizar_tema_dialogo_youtube()
+
+    def _actualizar_tema_dialogo_youtube(self) -> None:
+        """Mantiene la ventana de YouTube sincronizada con el tema activo."""
+        dialog = getattr(self, "_dialogo_youtube", None)
+        if dialog is None or not dialog.window.winfo_exists():
+            return
+        dialog.apply_theme(
+            self.tema.colors,
+            self.preferencias["font_family"],
+            self.preferencias["font_scale"],
+            self.preferencias["font_style"],
+        )
 
     def _actualizar_estilo_ttk(self) -> None:
         """Mantiene el selector de fuentes acorde con la paleta activa."""
@@ -705,6 +763,7 @@ class ChatUI:
             and self._dialogo_modelos.window.winfo_exists()
         ):
             self._dialogo_modelos.window.lift()
+            self._dialogo_modelos.window.focus_force()
             return
         self._dialogo_modelos = ModelSettingsDialog(
             self.root,
@@ -712,6 +771,62 @@ class ChatUI:
             self._actualizar_preferencias_modelo,
             self._cerrar_ajustes_modelos,
         )
+
+    def mostrar_ajustes_youtube(self) -> None:
+        """Abre la ventana para guardar la clave de YouTube."""
+        if (
+            self._dialogo_youtube is not None
+            and self._dialogo_youtube.window.winfo_exists()
+        ):
+            self._dialogo_youtube.window.lift()
+            self._dialogo_youtube.window.focus_force()
+            return
+        if (
+            self.save_youtube_api_key is None
+            or self.youtube_api_key_is_configured is None
+        ):
+            self.mostrar_notificacion(
+                "La configuración de YouTube no está disponible."
+            )
+            return
+        self._dialogo_youtube = YouTubeSettingsDialog(
+            self.root,
+            self.save_youtube_api_key,
+            self.youtube_api_key_is_configured,
+            self._cerrar_ajustes_youtube,
+            self.tema.colors,
+            self.preferencias["font_family"],
+            self.preferencias["font_scale"],
+            self.preferencias["font_style"],
+        )
+
+    def solicitar_guia_youtube(self) -> None:
+        """Pide abrir la guía de configuración desde el hilo de la interfaz."""
+        self.cola.put(("guia_youtube", None))
+
+    def _buscar_ultima_cancion_youtube(self) -> None:
+        """Pide al módulo de música abrir resultados de la última canción."""
+        if (
+            self.youtube_api_key_is_configured is not None
+            and not self.youtube_api_key_is_configured()
+        ):
+            self.mostrar_ajustes_youtube()
+            self.mostrar_notificacion(YOUTUBE_API_KEY_GUIDE)
+            return
+        if self.open_youtube_search is None:
+            self.mostrar_notificacion(
+                "La búsqueda de YouTube no está disponible."
+            )
+            return
+        try:
+            message = self.open_youtube_search()
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            self.mostrar_notificacion(
+                f"No pude abrir la búsqueda de YouTube: {error}"
+            )
+            return
+        if message:
+            self.mostrar_notificacion(message)
 
     def _actualizar_preferencias_modelo(
         self,
@@ -721,6 +836,9 @@ class ChatUI:
 
     def _cerrar_ajustes_modelos(self) -> None:
         self._dialogo_modelos = None
+
+    def _cerrar_ajustes_youtube(self) -> None:
+        self._dialogo_youtube = None
 
     def _actualizar_textos_envio(self) -> None:
         """Adapta los botones principales al ancho disponible y al estado."""
@@ -739,13 +857,14 @@ class ChatUI:
             and self._ventana_ajustes.winfo_exists()
         ):
             self._ventana_ajustes.lift()
+            self._ventana_ajustes.focus_force()
             return
 
         ventana = tk.Toplevel(self.root)
         self._ventana_ajustes = ventana
         ventana.title("Ajustes de interfaz · THANIA")
         ventana.geometry("680x740")
-        ventana.minsize(540, 520)
+        ventana.minsize(540, 600)
         ventana.configure(bg=_COLORES["background"])
         ventana.transient(self.root)
         ventana.protocol("WM_DELETE_WINDOW", self._guardar_y_cerrar_ajustes)
@@ -963,6 +1082,43 @@ class ChatUI:
             font=(_FUENTE, 10, "bold"),
         ).pack(side=tk.RIGHT)
 
+        bloque_musica = tk.Frame(
+            contenedor,
+            bg=_COLORES["surface"],
+            highlightbackground=_COLORES["border"],
+            highlightthickness=1,
+        )
+        bloque_musica.pack(fill=tk.X, pady=(0, 12))
+        tk.Label(
+            bloque_musica,
+            text="Música",
+            bg=_COLORES["surface"],
+            fg=_COLORES["text"],
+            font=(_FUENTE, 10, "bold"),
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(8, 2))
+        tk.Label(
+            bloque_musica,
+            text="Configura la clave que habilita las búsquedas de YouTube.",
+            bg=_COLORES["surface"],
+            fg=_COLORES["muted"],
+            font=(_FUENTE, 8),
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(0, 6))
+        acciones_musica = tk.Frame(bloque_musica, bg=_COLORES["surface"])
+        acciones_musica.pack(fill=tk.X, padx=12, pady=(0, 9))
+        self._crear_boton(
+            acciones_musica,
+            "Configurar YouTube",
+            self.mostrar_ajustes_youtube,
+            bg=_COLORES["surface_alt"],
+            fg=_COLORES["text"],
+            active_bg=_COLORES["selected"],
+            font=(_FUENTE, 9),
+            padx=10,
+            pady=6,
+        ).pack(fill=tk.X)
+
         tk.Label(
             contenedor,
             text="Colores personalizables",
@@ -1176,6 +1332,8 @@ class ChatUI:
                 estilos_muestra.pop("bg", None)
         self.apply_theme()
         self._actualizar_muestras_color()
+        ventana.after_idle(ventana.lift)
+        ventana.after_idle(ventana.focus_force)
 
     def _seleccionar_paleta(self, nombre: str) -> None:
         """Cambia a una paleta predefinida o conserva la paleta personalizada."""
@@ -1606,7 +1764,12 @@ class ChatUI:
 
     def enviar(self) -> None:
         """Valida el texto y procesa el mensaje en un hilo de trabajo."""
-        if self._cerrando or self.ocupado or self._placeholder_activo:
+        if (
+            self._cerrando
+            or self._iniciando
+            or self.ocupado
+            or self._placeholder_activo
+        ):
             return
 
         texto = self.entrada.get("1.0", "end-1c").strip()
@@ -1684,6 +1847,20 @@ class ChatUI:
             return
         self.cola.put(("fragmento", fragmento))
 
+    def completar_inicio(self, bienvenida: str) -> None:
+        """Publica la bienvenida cuando los servicios terminan de iniciar."""
+        if not self._cerrando:
+            self.cola.put(("inicio_completado", bienvenida))
+
+    def reportar_error_inicio(self, error: str) -> None:
+        """Muestra un fallo de inicialización sin habilitar el chat."""
+        if not self._cerrando:
+            self.cola.put(("error_inicio", error))
+
+    def mostrar_notificacion(self, mensaje: str) -> None:
+        """Encola un estado asíncrono para mostrarlo aparte de la respuesta."""
+        self.cola.put(("notificacion", mensaje))
+
     def detener(self) -> None:
         """Cancela inmediatamente la respuesta activa."""
         if not self.ocupado:
@@ -1723,7 +1900,12 @@ class ChatUI:
 
     def iniciar_nueva_conversacion(self) -> None:
         """Solicita un contexto nuevo sin bloquear la ventana."""
-        if self._cerrando or self.ocupado or self.nueva_conversacion is None:
+        if (
+            self._cerrando
+            or self._iniciando
+            or self.ocupado
+            or self.nueva_conversacion is None
+        ):
             return
 
         if self.iniciar_generacion is not None:
@@ -1777,7 +1959,7 @@ class ChatUI:
                 self.boton_nuevo.configure(state=tk.DISABLED)
             return
         colores = self.tema.colors
-        enviar_habilitado = not self.ocupado
+        enviar_habilitado = not self.ocupado and not self._iniciando
         color_envio = (
             colores["primary"] if enviar_habilitado else colores["surface_alt"]
         )
@@ -1822,7 +2004,11 @@ class ChatUI:
         self.boton_detener._thania_idle_bg = (
             colores["error"] if detener_habilitado else colores["surface_alt"]
         )
-        estado = tk.DISABLED if self.ocupado else tk.NORMAL
+        estado = (
+            tk.DISABLED
+            if self.ocupado or self._iniciando
+            else tk.NORMAL
+        )
         if self.nueva_conversacion is not None:
             self.boton_nuevo.configure(state=estado)
 
@@ -1875,6 +2061,22 @@ class ChatUI:
                     self.ocupado = False
                     self._actualizar_estado_botones()
                     self.entrada.focus_set()
+                    self._mostrar_notificaciones_pendientes()
+                elif tipo == "notificacion":
+                    if self.ocupado:
+                        self._notificaciones_pendientes.append(str(dato))
+                    else:
+                        self._agregar_mensaje("assistant", str(dato))
+                elif tipo == "guia_youtube":
+                    self.mostrar_ajustes_youtube()
+                elif tipo == "inicio_completado":
+                    self._iniciando = False
+                    self.entrada.configure(state=tk.NORMAL)
+                    self._reiniciar_vista(str(dato))
+                elif tipo == "error_inicio":
+                    self._reiniciar_vista(
+                        f"No se pudo iniciar THANIA:\n{dato}"
+                    )
                 elif tipo == "cancelando":
                     if not self.ocupado:
                         continue
@@ -1900,16 +2102,24 @@ class ChatUI:
 
         self.root.after(40, self.revisar_cola)
 
+    def _mostrar_notificaciones_pendientes(self) -> None:
+        """Publica estados recibidos antes de terminar la respuesta actual."""
+        for mensaje in self._notificaciones_pendientes:
+            self._agregar_mensaje("assistant", mensaje)
+        self._notificaciones_pendientes.clear()
+
     def _reiniciar_vista(self, bienvenida: str) -> None:
         """Reemplaza la conversación visible tras un reinicio exitoso."""
         for widget in self.contenedor_mensajes.winfo_children():
             widget.destroy()
         self._mensajes.clear()
         self._mensajes_visuales.clear()
+        self._notificaciones_pendientes.clear()
         self._etiqueta_respuesta = None
         self._texto_respuesta = ""
         self.chat_actual.configure(text="●   Nueva conversación")
         self._agregar_mensaje("assistant", bienvenida)
         self.ocupado = False
         self._actualizar_estado_botones()
-        self.entrada.focus_set()
+        if not self._iniciando:
+            self.entrada.focus_set()

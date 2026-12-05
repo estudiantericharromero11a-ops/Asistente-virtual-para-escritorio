@@ -1,20 +1,24 @@
 # `main.py` — lanzador de THANIA
 
-El archivo raíz compone la aplicación: registra los módulos, inicia el Core,
-obtiene el saludo de IA, crea la interfaz y adapta los eventos de los módulos
-a las acciones de la aplicación.
+El archivo raíz compone la aplicación: registra los módulos, muestra la
+interfaz y prepara el Core y el saludo de IA en segundo plano. También adapta
+los eventos de los módulos a las acciones de la aplicación.
 
 ## Secuencia de inicio
 
 1. Crea `Core` y registra `MemoryModule` (`memoria`), `IAModule` (`ia`),
    `MusicModule` (`musica`) y `JobModule` (`empleos`). La memoria se registra
    primero para que su base local esté abierta cuando inicie el módulo de IA.
-2. Llama a `core.start()`.
-3. Envía `ModuleRequest("welcome")` a `ia` y exige que
-   `response.payload["text"]` sea `str`; si no, lanza `TypeError`.
-4. Crea la ventana Tk y configura los callbacks que usa `ChatUI`.
-5. Entra en `root.mainloop()` hasta que se cierre la interfaz.
-6. En un bloque `finally`, llama a `core.stop()`.
+2. Crea la ventana Tk y configura `ChatUI` con un mensaje de progreso.
+   Mientras se inicia, el compositor permanece deshabilitado.
+3. En un hilo de trabajo, llama a `core.start()` y envía
+   `ModuleRequest("welcome")` a `ia`. Exige que `response.payload["text"]` sea
+   `str`; si no, informa el error en la ventana.
+4. Cuando el inicio termina, publica la bienvenida en la cola de la interfaz
+   y habilita el chat. La ventana entra en `root.mainloop()` mientras el hilo
+   prepara los servicios.
+5. Al cerrar, espera a que termine el hilo de inicio y, en un bloque `finally`,
+   llama a `core.stop()`.
 
 Si ocurre un error después de entrar al bloque `try`, el cierre del Core se
 intenta igualmente. Una excepción durante `core.stop()` se propaga y puede
@@ -27,10 +31,11 @@ despacha a `ia`. El callback de eventos valida el origen y admite:
 
 - `source == "ia"` y `name == "chat.chunk"`: exige un `text` de tipo `str` y
   lo muestra en la interfaz.
-- `source == "ia"` y `name` igual a `music.play` o `youtube.search`: exige
-  `query` de tipo `str`, despacha `ModuleRequest("play", {"query": query})`
-  a `musica` y exige que la respuesta tenga `text` de tipo `str` para
-  mostrarlo.
+- El evento `music.play_youtube` guarda la consulta más reciente y la envía
+  como `ModuleRequest("play_youtube", {"query": consulta})` a `musica`.
+- Los eventos `music.pause`, `music.resume`, `music.stop` y `music.volume`
+  despachan controles de reproducción al módulo `musica`; `music.volume`
+  requiere un nivel entero entre 0 y 100.
 - `source == "ia"` y `name == "jobs.search"`: despacha la búsqueda al módulo
   `empleos` y muestra su respuesta en el chat.
 - Los eventos `jobs.profile.get`, `jobs.profile.update` y `jobs.red_flags`
@@ -72,21 +77,22 @@ cancelación y emite un único fragmento informativo.
 ## Identificadores y dependencias
 
 Los identificadores de módulo y evento son cadenas sensibles a mayúsculas:
-`memoria`, `ia`, `musica`, `empleos`, `chat.chunk`, `music.play` y
-`youtube.search`. Los nombres y payloads deben coincidir con los emitidos por
-los módulos.
+`memoria`, `ia`, `musica`, `empleos`, `chat.chunk`, `music.pause`,
+`music.play_youtube`, `music.resume`, `music.stop` y `music.volume`.
+Los nombres y payloads deben coincidir con los emitidos por los módulos.
 
 El lanzador importa `ChatUI`, pero esta documentación no describe la
-implementación de `interface`. Tkinter, Ollama, `yt-dlp`, el servidor local
-de Ollama y el navegador son dependencias o recursos del flujo. Sus errores
-no se convierten en respuestas de éxito; se propagan según el módulo o
-biblioteca que los produce.
+implementación de `interface`. Tkinter, Ollama y el servidor local de Ollama
+son dependencias o recursos del flujo.
+Los errores musicales se informan en la interfaz sin cerrar la aplicación.
 
 ## Concurrencia
 
 La función `main`, los despachos y callbacks son síncronos. El bucle de eventos
-de Tkinter controla la interfaz; este lanzador no crea hilos ni asegura que
-los módulos soporten llamadas simultáneas desde otros hilos.
+de Tkinter controla la interfaz; el módulo de música delega la búsqueda y
+apertura de resultados a hilos de trabajo. Reutiliza los resultados de la
+misma consulta cuando se abre la vista de búsqueda después de iniciar la
+reproducción.
 
 ## Salida de procesos
 
