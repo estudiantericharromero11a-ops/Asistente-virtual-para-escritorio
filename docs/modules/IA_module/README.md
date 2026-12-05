@@ -2,9 +2,18 @@
 
 El paquete ofrece capacidades conversacionales a través del contrato del Core.
 `IAModule` mantiene un `ContextoChat`, inicia Ollama cuando hace falta y
-expone acciones de bienvenida, conversación y nueva conversación. Los módulos
-de apoyo seleccionan personalidad y longitud de respuesta, y detectan
-solicitudes de música o búsqueda en YouTube.
+expone acciones de bienvenida, conversación y nueva conversación. Puede
+recibir una instancia de `MemoryModule` y un despachador para enrutar comandos
+y búsquedas de contexto por el Core. Los módulos de apoyo seleccionan
+personalidad y longitud de respuesta, y detectan solicitudes de música o
+búsqueda en YouTube.
+
+Los modelos se configuran por función desde **Modelos de IA** en la interfaz:
+conversación, clasificación de intenciones/ofertas y embeddings. El selector
+muestra los modelos locales que Ollama anuncia como compatibles. Si el modelo
+de conversación configurado ya no está instalado, el inicio usa uno compatible
+disponible durante esa sesión y lo registra en el log; el usuario puede guardar
+la selección desde la interfaz.
 
 ## Inicio y ciclo de vida
 
@@ -24,7 +33,7 @@ simultáneas.
 | --- | --- | --- |
 | `welcome` | Sin campos requeridos | `{"text": str}` con el mensaje inicial |
 | `new_chat` | Sin campos requeridos | `{"text": str}`; sustituye el contexto al generar correctamente el saludo |
-| `chat` | `payload["text"]` debe ser `str` | Respuesta conversacional como `{"text": str}` o intención externa como `{"intent": str, "query": str}` |
+| `chat` | `payload["text"]` debe ser `str` | Respuesta conversacional como `{"text": str}`, intención externa como `{"intent": str, "query": str}`, o resultado de un comando `/memoria` |
 | `stop` | Sin campos requeridos | `{"text": "Conversación detenida"}` y activa la cancelación |
 
 Durante una respuesta conversacional, el adaptador emite eventos `chat.chunk`
@@ -54,6 +63,7 @@ mayúsculas. El lanzador espera exactamente estos nombres y payloads.
 
 - [Adaptador `IAModule`](adapter.md)
 - [Contexto conversacional](chat_context.md)
+- [Memoria persistente](../memory_module/README.md)
 - [Clasificador de intención multimedia](intent_classifier.md)
 - [Puente de compatibilidad](main.md)
 - [Gestión del servidor Ollama](ollama_server.md)

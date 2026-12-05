@@ -1,8 +1,10 @@
 # `modules/IA_module/chat_context.py` — `ContextoChat`
 
 `ContextoChat` conserva el historial de una conversación, prepara los mensajes
-para Ollama y transmite respuestas generadas por fragmentos. Usa el modelo
-`gemma3:4b` mediante `ollama.chat`.
+para Ollama y transmite respuestas generadas por fragmentos. Usa el modelo de
+conversación seleccionado en **Modelos de IA** y puede recibir el
+`MemoryModule` junto con un despachador del Core para recuperar recuerdos
+persistentes relevantes.
 
 ## Estado conversacional
 
@@ -21,9 +23,13 @@ formato se propagan.
 1. Si `texto` es un comando de personalidad reconocido o inválido, devuelve
    la confirmación o ayuda por `mostrar`, registra ambos mensajes y no llama
    al modelo.
-2. De lo contrario, selecciona el tono, gradúa la extensión y transmite cada
-   fragmento no vacío de Ollama a `mostrar`.
-3. Al concluir correctamente, une los fragmentos y añade la solicitud y la
+2. Si hay recuerdos guardados, solicita al Core una búsqueda semántica de hasta
+   tres recuerdos relevantes. Los vectores faltantes del modelo seleccionado
+   se generan antes de buscar. Si falla la búsqueda, registra una advertencia
+   y continúa sin recuerdos.
+3. Selecciona el tono, gradúa la extensión y transmite cada fragmento no vacío
+   de Ollama a `mostrar`.
+4. Al concluir correctamente, une los fragmentos y añade la solicitud y la
    respuesta completa al historial.
 
 Si la llamada al modelo o `mostrar` falla antes de concluir, la excepción se
@@ -36,14 +42,16 @@ silencio, termina el bucle y intenta cerrar el iterador de Ollama.
 
 `registrar_accion_externa(texto, accion, consulta)` añade la solicitud del
 usuario y un resumen de la acción al historial; no ejecuta la acción externa.
-El resumen actual menciona YouTube independientemente del valor de `accion`.
+El resumen distingue entre búsquedas laborales, música/YouTube y otras
+acciones externas.
 
 ## Preparación del prompt y personalidad
 
 `_preparar_mensajes` crea una lista nueva para la llamada actual: combina el
 mensaje de sistema base con las instrucciones de personalidad y extensión,
-añade el historial previo y termina con el mensaje actual. No reemplaza el
-mensaje de sistema guardado en `historial`.
+añade los recuerdos relevantes como datos de contexto delimitados, el
+historial previo y el mensaje actual. No reemplaza el mensaje de sistema
+guardado en `historial`.
 
 `_cambiar_personalidad` procesa un modo ya interpretado: `None` devuelve
 instrucciones de uso; `auto` elimina la preferencia fija y vuelve al modo

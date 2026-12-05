@@ -53,8 +53,9 @@ class ModuleLifecycle:
             raise
 
     def stop(self) -> None:
-        """Detiene los módulos iniciados en orden inverso."""
+        """Detiene módulos en orden inverso y conserva los fallidos para reintento."""
         errores: list[Exception] = []
+        fallidos: list[str] = []
         for module_id in reversed(self._started_modules):
             log_process(
                 "core.lifecycle", f"Deteniendo módulo: {module_id}", status="RUN"
@@ -68,12 +69,13 @@ class ModuleLifecycle:
                     status="ERROR",
                 )
                 errores.append(error)
+                fallidos.append(module_id)
             else:
                 log_process(
                     "core.lifecycle", f"Módulo detenido: {module_id}", status="OK"
                 )
 
-        self._started_modules.clear()
-        self._running = False
+        self._started_modules = list(reversed(fallidos))
+        self._running = bool(self._started_modules)
         if errores:
             raise ExceptionGroup("Uno o más módulos fallaron al detenerse", errores)

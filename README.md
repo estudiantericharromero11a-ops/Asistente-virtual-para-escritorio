@@ -17,7 +17,8 @@ pulido y nuevas capacidades.
 Actualmente disponible:
 
 - Chat local mediante Ollama.
-- Modelo conversacional `gemma3:4b`.
+- Modelos de conversación, clasificación y embeddings seleccionables desde la
+  interfaz entre los modelos instalados localmente en Ollama.
 - Respuestas por streaming en la interfaz.
 - Historial de conversación dentro de la sesión.
 - Personalidad automática y estilos configurables.
@@ -26,6 +27,10 @@ Actualmente disponible:
 - Copiado del historial al portapapeles.
 - Detección de órdenes para reproducir música o buscar en YouTube.
 - Apertura del primer resultado encontrado en el navegador.
+- Búsqueda de vacantes en Get on Board y Computrabajo Colombia.
+- Clasificación local de stack, seniority, salario y señales de riesgo laboral.
+- Perfil laboral y ofertas guardados localmente en SQLite.
+- Recuerdos personales guardados localmente y recuperados por similitud.
 - Arquitectura modular coordinada por un Core central.
 - Registro de actividad y etapas del proceso en consola.
 
@@ -38,7 +43,7 @@ Capacidades mostradas en la interfaz pero todavía no implementadas:
 
 > THANIA usa recursos locales, pero el uso de YouTube abre el navegador y
 > requiere conexión a Internet. Ollama debe tener disponible el modelo
-> configurado en el proyecto.
+> conversacional; la memoria semántica requiere además el modelo de embeddings.
 
 ## Características
 
@@ -53,6 +58,47 @@ También permite control directo de la generación:
 - Botón **Stop** para detener una respuesta.
 - Comandos como `silencio`, `detente`, `cállate` o `stop`.
 - Comando `/persona` para consultar o cambiar el estilo conversacional.
+
+### Búsqueda de empleo
+
+El módulo laboral busca ofertas públicas y las ordena según las preferencias
+del perfil. Comandos disponibles:
+
+```text
+Busca empleos de Python remoto
+/perfil empleo
+/perfil empleo skills=Python,React; seniority=Senior; modality=Remoto; location=Colombia; minimum_salary=5000000
+/alertas empleo
+```
+
+La base de ofertas y el perfil se guardan en `%USERPROFILE%\.thania\jobs.sqlite3`.
+La clasificación con el modelo local seleccionado es orientativa; las fuentes públicas pueden
+cambiar o dejar de responder. Consulta [la documentación del módulo de empleo](docs/modules/job_module/README.md)
+para los detalles de fuentes y límites.
+
+### Memoria personal
+
+THANIA puede guardar recuerdos que indiques explícitamente, buscarlos por
+significado y añadir los más relevantes al contexto de una respuesta. Los
+recuerdos se guardan en `%USERPROFILE%\.thania\memory.sqlite3`; no se suben a
+un servicio externo. El archivo SQLite no está cifrado: no guardes contraseñas
+ni datos altamente sensibles. El historial completo de chat todavía no se
+conserva entre ejecuciones.
+
+```text
+/memoria recordar Prefiero respuestas breves y directas.
+/memoria buscar ¿Qué estilo de respuesta prefiero?
+/memoria listar
+/memoria borrar 1
+```
+
+La búsqueda semántica utiliza Ollama y un modelo de embeddings local. El
+predeterminado es `embeddinggemma`; puedes instalarlo con
+`ollama pull embeddinggemma` y seleccionarlo en **Modelos de IA**. Si cambias
+el modelo, los vectores que falten se generan al buscar por primera vez después
+de reiniciar; `/memoria reindexar` permite regenerarlos manualmente. El selector
+comprueba la capacidad de embeddings de Ollama, pero no estima el ajuste en RAM
+o VRAM.
 
 ### Música y YouTube
 
@@ -75,6 +121,7 @@ multimedia y la coordinación mediante contratos comunes.
 ```text
 main.py
   |-> Core
+       |-> Modulo de memoria
        |-> Modulo IA
        |-> Modulo musica
   |-> Interfaz Tkinter
@@ -89,7 +136,8 @@ visibles o llamadas a otros módulos.
 - Python
 - Tkinter
 - Ollama
-- Modelo Gemma 3 4B
+- Ollama con modelos locales seleccionables desde la interfaz
+- Modelo de embeddings local (memoria semántica, opcional)
 - `ollama` para integración con el servidor local
 - `yt-dlp` para búsqueda de resultados de YouTube
 - `requests` para comprobar el servidor local
@@ -126,20 +174,30 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-Instala el modelo configurado en Ollama:
+Instala el modelo predeterminado de conversación en Ollama:
 
 ```powershell
 ollama pull gemma3:4b
+ollama pull embeddinggemma
 ```
 
-Verifica que Ollama pueda iniciar el servidor:
+`embeddinggemma` solo se necesita para usar la memoria semántica y requiere
+Ollama 0.11.10 o superior; puedes instalarlo más adelante. En la aplicación,
+abre **Modelos de IA** para elegir entre los modelos instalados. Las
+preferencias se guardan en `%USERPROFILE%\.thania\models.json` y se aplican
+al reiniciar. Si el modelo de conversación guardado ya no está instalado,
+THANIA usa otro modelo compatible disponible solo para esa sesión.
+Verifica que
+Ollama pueda iniciar el servidor:
 
 ```powershell
 ollama serve
 ```
 
 THANIA también intenta iniciar el servidor local automáticamente si no está
-activo. Si Ollama ya está ejecutándose, la aplicación lo reutiliza.
+activo. Si Ollama ya está ejecutándose, la aplicación lo reutiliza. El modelo
+de embeddings es opcional para el arranque y se carga al guardar o recuperar
+recuerdos.
 
 ## Ejecución
 
@@ -181,10 +239,16 @@ core/
 modules/
   IA_module/
     conversación, Ollama, personalidad y clasificación de intenciones
+  memory_module/
+    recuerdos explícitos y recuperación semántica local
+  job_module/
+    búsqueda laboral, perfil y análisis de ofertas
   music_module/
     búsqueda y reproducción en YouTube
   interface/
     interfaz gráfica con Tkinter
+  model_settings.py
+    preferencias locales de modelos Ollama por función
 
 docs/
   documentación técnica por componente
@@ -205,15 +269,18 @@ La documentación técnica se encuentra en [`docs/README.md`](docs/README.md):
 - [Lanzador principal](docs/main.md)
 - [Módulo de IA](docs/modules/IA_module/README.md)
 - [Módulo de música](docs/modules/music_module/README.md)
+- [Módulo de empleo](docs/modules/job_module/README.md)
 
 ## Limitaciones conocidas
 
 - El proyecto está diseñado principalmente para Windows.
 - La API de Ollama debe estar disponible en `http://localhost:11434`.
-- El arranque puede tardar mientras Ollama carga `gemma3:4b`.
+- El arranque puede tardar mientras Ollama carga el modelo de conversación
+  seleccionado.
 - La clasificación multimedia depende de otra llamada al modelo.
-- El contexto de conversación se mantiene en memoria y no tiene persistencia
-  entre ejecuciones.
+- El historial completo de conversación se mantiene en memoria y no tiene
+  persistencia entre ejecuciones; la memoria persistente solo conserva los
+  datos guardados expresamente con `/memoria recordar`.
 - Las operaciones principales son síncronas dentro de sus módulos.
 - La interfaz puede realizar cambios visuales desde el hilo principal y tiene
   todavía funciones deshabilitadas.
@@ -224,7 +291,7 @@ La documentación técnica se encuentra en [`docs/README.md`](docs/README.md):
 Posibles líneas de evolución:
 
 - Persistencia del historial de conversaciones.
-- Configuración editable de modelo, servidor y parámetros.
+- Configuración editable de servidor y parámetros.
 - Adjuntar documentos y otros archivos.
 - Biblioteca y organización de conversaciones.
 - Métricas de uso y generación.

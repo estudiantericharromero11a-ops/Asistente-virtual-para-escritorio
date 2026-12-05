@@ -6,7 +6,8 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Literal
 
-import ollama
+from modules.IA_module.ollama_server import chat_ollama
+from modules.model_settings import load_model_preferences
 
 
 _CANDIDATO_MEDIA = re.compile(
@@ -57,7 +58,11 @@ class MediaIntent:
     query: str
 
 
-def detectar_intencion_media(texto: str) -> MediaIntent | None:
+def detectar_intencion_media(
+    texto: str,
+    *,
+    model: str | None = None,
+) -> MediaIntent | None:
     """Pide al modelo clasificar mensajes que podrían ser órdenes multimedia.
 
     Los mensajes sin señales de música, reproducción o YouTube omiten esta
@@ -76,8 +81,8 @@ def detectar_intencion_media(texto: str) -> MediaIntent | None:
     if _CANDIDATO_MEDIA.search(normalizado) is None:
         return None
 
-    resultado = ollama.chat(
-        model="gemma3:4b",
+    resultado = chat_ollama(
+        model=model or load_model_preferences().classification_model,
         messages=[
             {"role": "system", "content": _INSTRUCCIONES},
             {"role": "user", "content": texto},

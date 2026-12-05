@@ -1,6 +1,6 @@
 """Registro de módulos y reglas de enrutamiento del coordinador."""
 
-from core.contracts import Module, ModuleRequest, RequestRouter
+from core.contracts import Module, RequestRouter
 from core.process_log import log_process
 
 
@@ -13,11 +13,20 @@ class ModuleRegistry:
 
     def register_module(self, module: Module) -> None:
         """Valida y añade un módulo al registro."""
-        module_id = module.module_id
+        module_id = getattr(module, "module_id", None)
         if not isinstance(module_id, str) or not module_id.strip():
             raise ValueError("El módulo debe tener un identificador no vacío")
+        if module_id != module_id.strip():
+            raise ValueError(
+                "El identificador del módulo no puede tener espacios externos"
+            )
         if module_id in self._modules:
             raise ValueError(f"El módulo '{module_id}' ya está registrado")
+        for method_name in ("start", "handle", "stop"):
+            if not callable(getattr(module, method_name, None)):
+                raise TypeError(
+                    f"El módulo '{module_id}' debe implementar {method_name}()"
+                )
 
         self._modules[module_id] = module
         log_process("core.registry", f"Módulo registrado: {module_id}", status="OK")

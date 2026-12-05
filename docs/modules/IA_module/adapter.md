@@ -5,10 +5,13 @@ protocolo común de `Module` del Core. Su identificador estable es `ia`.
 
 ## Construcción e inicio
 
-`IAModule()` inicializa referencias internas vacías; no inicia procesos ni
-crea una conversación. `start()` llama a `iniciar_ollama()` y crea un
-`ContextoChat`. Si Ollama ya está activo, el proceso asociado queda como
-`None` y este adaptador no intentará detener ese servidor al cerrar.
+`IAModule(memoria=None, model_preferences=None, memory_dispatcher=None)`
+inicializa referencias internas; no inicia procesos ni crea una conversación.
+La aplicación registra `MemoryModule` antes de IA e inyecta un despachador que
+envía las operaciones a `core.dispatch("memoria", request)`. `start()` llama
+a `iniciar_ollama()` y crea un `ContextoChat` con esa configuración. Si Ollama
+ya está activo, el proceso asociado queda como `None` y este adaptador no
+intentará detener ese servidor al cerrar.
 
 Si la creación del contexto falla, `start()` intenta detener solo el proceso
 que recibió de `iniciar_ollama()`. Propaga el error original si la limpieza
@@ -26,6 +29,9 @@ Todas las acciones requieren contexto iniciado. Si no existe, se lanza
   ambos pasos funcionan reemplaza el contexto actual. Devuelve el saludo como
   `text`.
 - `chat`: exige `request.payload["text"]` de tipo `str`, o lanza `ValueError`.
+  Si el texto empieza con `/memoria`, lo delega por el despachador de Core al
+  módulo de memoria y emite el resultado como `chat.chunk`. En ausencia de un
+  despachador, conserva compatibilidad con el acceso directo configurado.
   Si se detecta una intención multimedia, registra la acción en el historial,
   emite `music.play` para `play_music` o `youtube.search` para
   `youtube_search`, y devuelve `intent` y `query`. Si no, transmite cada

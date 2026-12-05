@@ -19,19 +19,21 @@ antes de propagar el error.
 ## Detención
 
 `stop()` intenta detener todos los módulos iniciados en orden inverso, incluso
-si alguno lanza una excepción. Al terminar los intentos, vacía la lista y marca
-el Core como inactivo; luego lanza un `ExceptionGroup` con los errores
-recopilados, si los hubo. Los errores no se reintentan en una llamada posterior.
+si alguno lanza una excepción. Los módulos detenidos correctamente se retiran
+del estado activo; los que fallan se conservan para que una llamada posterior
+a `stop()` pueda reintentar su cierre. Si queda algún módulo pendiente, el Core
+permanece marcado como activo y no permite iniciar de nuevo ni registrar
+módulos. Cada intento lanza un `ExceptionGroup` con los errores recopilados.
 
-Tras una detención normal, `stop()` puede llamarse otra vez sin efectos. La
-operación es efectivamente repetible en ese estado limpio; si una detención
-anterior falló, repetirla tampoco reintenta ese módulo.
+Tras una detención normal, `stop()` puede llamarse otra vez sin efectos. Para
+que los reintentos sean seguros, la implementación de `stop()` de cada módulo
+debe tolerar repetición incluso si un intento anterior falló parcialmente.
 
 ## Estado
 
 - `running`: indica si el Core está marcado como activo.
 - `is_started(module_id)`: indica si el inicio de ese módulo terminó
-  correctamente y aún no se ha limpiado el estado.
+  correctamente y todavía requiere limpieza, incluido un cierre que falló.
 
 El estado y la lista interna no están protegidos para acceso concurrente.
 `start` y `stop` son operaciones síncronas; deben coordinarse desde un único

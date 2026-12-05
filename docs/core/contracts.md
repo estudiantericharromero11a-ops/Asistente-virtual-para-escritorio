@@ -11,6 +11,9 @@ Solicitud inmutable con:
 - `payload: Mapping[str, object]`: argumentos específicos de esa operación;
   por omisión es un mapa vacío.
 
+La acción debe ser texto no vacío. El payload debe ser un mapa con claves de
+texto; al construir la solicitud se copia superficialmente y se expone como un
+mapa de solo lectura. Los valores anidados no se copian ni se congelan.
 El contrato no valida si una acción existe ni qué claves debe tener el payload.
 Cada módulo valida las acciones y los datos que acepta. El Core no normaliza
 las cadenas; los nombres son sensibles a mayúsculas. Se recomienda usar
@@ -19,8 +22,9 @@ acciones en `snake_case`.
 ## `ModuleResponse`
 
 Respuesta inmutable cuyo `payload` es un `Mapping[str, object]` vacío por
-omisión. El Core exige que `handle` devuelva una instancia de `ModuleResponse`;
-no interpreta el contenido del payload.
+omisión. El payload se copia superficialmente y se expone como mapa de solo
+lectura. El Core exige que `handle` devuelva una instancia de
+`ModuleResponse`; no interpreta el contenido del payload.
 
 ## `ModuleEvent`
 
@@ -30,10 +34,12 @@ Evento inmutable con:
 - `name`: nombre del evento.
 - `payload`: datos asociados, vacío por omisión.
 
-No hay validación de formato o correspondencia entre `source` y un módulo
-registrado. Se recomienda que `source` coincida con `module_id` y nombrar
-eventos con puntos y un prefijo descriptivo, por ejemplo `chat.chunk`. El
-consumidor debe validar el nombre y el payload que espera.
+`source` y `name` deben ser texto no vacío. El payload se copia
+superficialmente y se expone como mapa de solo lectura. Al despachar, el Core
+también exige que `source` coincida con el `module_id` del módulo que emite el
+evento. Se recomienda nombrar eventos con puntos y un prefijo descriptivo, por
+ejemplo `chat.chunk`. El consumidor debe validar el nombre y el payload que
+espera.
 
 ## Alias de callback
 
@@ -64,9 +70,9 @@ Cada módulo expone un `module_id` de tipo `str` y los métodos `start`,
 - El módulo decide qué excepción usar para una acción o payload inválido; no
   hay una excepción de dominio impuesta por el protocolo. Una excepción de
   `handle` se registra y se vuelve a propagar.
-- `stop()` libera los recursos. El Core lo llama una vez por cada inicio
-  completado, en orden inverso. Se recomienda que la implementación sea segura
-  ante llamadas repetidas, aunque el Core no exige idempotencia.
+- `stop()` libera los recursos. El Core lo llama en orden inverso por cada
+  inicio completado; si falla, puede reintentarlo en una llamada posterior.
+  Debe tolerar repetición incluso si un intento anterior falló parcialmente.
 
 El protocolo no exige `thread-safety`. El Core llama los métodos y `emit` de
 forma síncrona y no serializa llamadas concurrentes; un módulo usado desde

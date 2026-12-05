@@ -32,7 +32,6 @@ _FRASES_SILENCIO = (
     "detente",
     "detener",
     "para ya",
-    "para",
     "alto",
     "stop",
 )
@@ -54,6 +53,9 @@ def es_comando_silencio(texto: str) -> bool:
     for prefijo in ("por favor ", "quiero que ", "ya "):
         if normalizado.startswith(prefijo):
             normalizado = normalizado[len(prefijo):].strip()
+
+    if normalizado == "para":
+        return True
 
     return any(
         normalizado == frase

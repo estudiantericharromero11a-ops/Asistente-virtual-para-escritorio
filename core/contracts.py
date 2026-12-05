@@ -2,7 +2,18 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Protocol
+
+
+def _snapshot_payload(payload: Mapping[str, object]) -> Mapping[str, object]:
+    """Valida y crea una copia superficial de solo lectura del payload."""
+    if not isinstance(payload, Mapping):
+        raise TypeError("El payload debe ser un mapa")
+    snapshot = dict(payload)
+    if any(not isinstance(key, str) for key in snapshot):
+        raise TypeError("Las claves del payload deben ser texto")
+    return MappingProxyType(snapshot)
 
 
 @dataclass(frozen=True)
@@ -17,6 +28,11 @@ class ModuleRequest:
     action: str
     payload: Mapping[str, object] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.action, str) or not self.action.strip():
+            raise ValueError("La acción debe ser texto no vacío")
+        object.__setattr__(self, "payload", _snapshot_payload(self.payload))
+
 
 @dataclass(frozen=True)
 class ModuleResponse:
@@ -27,6 +43,9 @@ class ModuleResponse:
     """
 
     payload: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "payload", _snapshot_payload(self.payload))
 
 
 @dataclass(frozen=True)
@@ -42,6 +61,13 @@ class ModuleEvent:
     source: str
     name: str
     payload: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, str) or not self.source.strip():
+            raise ValueError("El origen del evento debe ser texto no vacío")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("El nombre del evento debe ser texto no vacío")
+        object.__setattr__(self, "payload", _snapshot_payload(self.payload))
 
 
 EventHandler = Callable[[ModuleEvent], None]

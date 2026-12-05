@@ -5,13 +5,12 @@ detiene módulos y no ejecuta rutas al registrarlas.
 
 ## Registro de módulos
 
-`register_module(module)` lee `module.module_id` y exige que sea una cadena no
-vacía después de aplicar `strip()` para la comprobación. El identificador se
-almacena tal cual: no se recorta ni normaliza. Por ello, identificadores con
-espacios alrededor pueden registrarse si contienen algún carácter no blanco,
-pero deben evitarse.
+`register_module(module)` exige un `module_id` de texto no vacío, sin espacios
+al principio o al final. También valida que `start`, `handle` y `stop` sean
+invocables antes de guardar el módulo.
 
 - Un identificador inválido o duplicado produce `ValueError`.
+- Un módulo sin alguno de los métodos requeridos produce `TypeError`.
 - `get_module(module_id)` devuelve el objeto registrado o lanza `KeyError`.
 - `has_module(module_id)` comprueba si existe.
 - `modules()` devuelve una instantánea en orden de registro.

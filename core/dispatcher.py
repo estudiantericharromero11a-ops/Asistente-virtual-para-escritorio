@@ -29,6 +29,8 @@ class ModuleDispatcher:
         emit: EventHandler | None = None,
     ) -> ModuleResponse:
         """Envía una solicitud al módulo especificado."""
+        if not isinstance(request, ModuleRequest):
+            raise TypeError("La solicitud debe ser ModuleRequest")
         if not self._registry.has_module(module_id):
             raise KeyError(f"El módulo '{module_id}' no está registrado")
         if not self._lifecycle.running or not self._lifecycle.is_started(module_id):
@@ -40,6 +42,15 @@ class ModuleDispatcher:
         def reenviar_evento(evento: ModuleEvent) -> None:
             """Cuenta los eventos y los devuelve al solicitante."""
             nonlocal cantidad_eventos
+            if not isinstance(evento, ModuleEvent):
+                raise TypeError(
+                    f"El módulo '{module_id}' debe emitir ModuleEvent"
+                )
+            if evento.source != module_id:
+                raise ValueError(
+                    f"El evento del módulo '{module_id}' declara un origen "
+                    f"distinto: '{evento.source}'"
+                )
             cantidad_eventos += 1
             if emit is not None:
                 emit(evento)
@@ -51,6 +62,10 @@ class ModuleDispatcher:
         )
         try:
             respuesta = module.handle(request, reenviar_evento)
+            if not isinstance(respuesta, ModuleResponse):
+                raise TypeError(
+                    f"El módulo '{module_id}' debe devolver ModuleResponse"
+                )
         except Exception as error:
             log_process(
                 "core.dispatcher",
@@ -58,10 +73,6 @@ class ModuleDispatcher:
                 status="ERROR",
             )
             raise
-        if not isinstance(respuesta, ModuleResponse):
-            raise TypeError(
-                f"El módulo '{module_id}' debe devolver ModuleResponse"
-            )
         log_process(
             "core.dispatcher",
             f"Acción completada por '{module_id}'; eventos={cantidad_eventos}",
@@ -76,6 +87,8 @@ class ModuleDispatcher:
         emit: EventHandler | None = None,
     ) -> ModuleResponse:
         """Despacha al primer destino coincidente o al módulo predeterminado."""
+        if not isinstance(request, ModuleRequest):
+            raise TypeError("La solicitud debe ser ModuleRequest")
         if not self._lifecycle.running:
             raise RuntimeError("El Core no está iniciado")
 

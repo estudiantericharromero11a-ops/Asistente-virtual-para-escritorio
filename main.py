@@ -6,12 +6,15 @@ Los módulos individuales no son los lanzadores de la aplicación completa.
 
 import tkinter as tk
 
-from core.contracts import ModuleEvent, ModuleRequest
+from core.contracts import ModuleEvent, ModuleRequest, ModuleResponse
 from core.core import Core
 from core.process_log import log_process, print_banner, print_stage
 from modules.interface.chat_ui import ChatUI
 from modules.IA_module.adapter import IAModule
+from modules.job_module.adapter import JobModule
+from modules.memory_module import MemoryModule
 from modules.music_module.adapter import MusicModule
+from modules.model_settings import load_model_preferences
 
 
 def main() -> None:
@@ -24,8 +27,26 @@ def main() -> None:
     print_stage(1, 3, "Preparando módulos y servicios")
     log_process("application", "Iniciando THANIA", status="RUN")
     core = Core()
-    core.register_module(IAModule())
+    model_preferences = load_model_preferences()
+    job_module = JobModule(
+        enabled=False,
+        model_preferences=model_preferences,
+    )
+    memory_module = MemoryModule(model_preferences=model_preferences)
+    core.register_module(memory_module)
+
+    def dispatch_memory(request: ModuleRequest) -> ModuleResponse:
+        return core.dispatch("memoria", request)
+
+    core.register_module(
+        IAModule(
+            memory_module,
+            model_preferences,
+            memory_dispatcher=dispatch_memory,
+        )
+    )
     core.register_module(MusicModule())
+    core.register_module(job_module)
 
     try:
         core.start()
@@ -90,6 +111,45 @@ def main() -> None:
                     mostrar(texto_media)
                     return
 
+                if evento.name == "jobs.search":
+                    consulta = evento.payload.get("query")
+                    if not isinstance(consulta, str):
+                        raise TypeError(
+                            "El evento jobs.search debe contener una consulta"
+                        )
+                    respuesta_empleos = core.dispatch(
+                        "empleos",
+                        ModuleRequest("search", {"query": consulta}),
+                    )
+                    texto_empleos = respuesta_empleos.payload.get("text")
+                    if not isinstance(texto_empleos, str):
+                        raise TypeError(
+                            "El módulo de empleo debe devolver texto"
+                        )
+                    mostrar(texto_empleos)
+                    return
+
+                job_actions = {
+                    "jobs.profile.get": "profile.get",
+                    "jobs.profile.update": "profile.update",
+                    "jobs.red_flags": "red_flags.list",
+                }
+                if evento.name in job_actions:
+                    respuesta_empleos = core.dispatch(
+                        "empleos",
+                        ModuleRequest(
+                            job_actions[evento.name],
+                            dict(evento.payload),
+                        ),
+                    )
+                    texto_empleos = respuesta_empleos.payload.get("text")
+                    if not isinstance(texto_empleos, str):
+                        raise TypeError(
+                            "El módulo de empleo debe devolver texto"
+                        )
+                    mostrar(texto_empleos)
+                    return
+
                 raise ValueError(
                     f"Evento de IA no soportado: {evento.name}"
                 )
@@ -113,11 +173,16 @@ def main() -> None:
             return texto
 
         def detener_generacion() -> object:
-            """Solicita al módulo de IA que detenga la generación activa."""
+            """Solicita que se cancelen la respuesta y la búsqueda laboral."""
+            core.dispatch("empleos", ModuleRequest("stop"))
             return core.dispatch(
                 "ia",
                 ModuleRequest("stop"),
             )
+
+        def iniciar_generacion() -> None:
+            """Restablece la cancelación laboral mediante el Core."""
+            core.dispatch("empleos", ModuleRequest("search.begin"))
 
         ChatUI(
             root,
@@ -126,6 +191,8 @@ def main() -> None:
             mensaje_inicial=bienvenida,
             nueva_conversacion=nueva_conversacion,
             detener_generacion=detener_generacion,
+            iniciar_generacion=iniciar_generacion,
+            model_preferences=model_preferences,
         )
         print_stage(3, 3, "THANIA está lista")
         log_process(

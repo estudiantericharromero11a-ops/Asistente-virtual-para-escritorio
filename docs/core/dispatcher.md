@@ -5,27 +5,29 @@ llamar al método `handle` del módulo.
 
 ## Despacho directo: `dispatch`
 
-1. Comprueba que `module_id` esté registrado; si no, lanza `KeyError`.
-2. Comprueba que el Core esté iniciado y que el módulo haya completado
+1. Comprueba que `request` sea `ModuleRequest`; si no, lanza `TypeError`.
+2. Comprueba que `module_id` esté registrado; si no, lanza `KeyError`.
+3. Comprueba que el Core esté iniciado y que el módulo haya completado
    `start`; si no, lanza `RuntimeError`.
-3. Llama sincrónicamente a `module.handle(request, reenviar_evento)`.
-4. Verifica que el resultado sea `ModuleResponse`; de lo contrario, lanza
+4. Llama sincrónicamente a `module.handle(request, reenviar_evento)`.
+5. Verifica que el resultado sea `ModuleResponse`; de lo contrario, lanza
    `TypeError`.
 
 Los errores que ocurren dentro de `handle` (incluidos errores del callback
-`emit`) se registran en la salida estándar y se vuelven a lanzar. El error por
-tipo de respuesta incorrecto se lanza después de retornar de `handle`.
+`emit`) y el tipo de respuesta incorrecto se registran en la salida estándar y
+se vuelven a lanzar.
 
-El Core siempre proporciona al módulo un callback interno. Cada evento se
-cuenta; si el llamador proporcionó `emit`, el callback reenvía el evento a ese
-consumidor de forma inmediata. Si no lo proporcionó, el evento no se entrega.
-Una excepción de `emit` se propaga dentro de la llamada a `handle` y puede
-interrumpir el procesamiento del módulo.
+El Core siempre proporciona al módulo un callback interno. Cada evento debe ser
+`ModuleEvent` y su `source` debe coincidir con `module_id`; de lo contrario,
+lanza `TypeError` o `ValueError`. Cada evento válido se cuenta; si el llamador
+proporcionó `emit`, se reenvía inmediatamente. Si no lo proporcionó, no se
+entrega al consumidor. Una excepción de `emit` se propaga dentro de `handle` y
+puede interrumpir el procesamiento del módulo.
 
 ## Despacho enrutado: `dispatch_routed`
 
-Requiere que el Core esté iniciado. Recorre las rutas en el orden en que se
-registraron:
+Valida que la solicitud sea `ModuleRequest` y requiere que el Core esté
+iniciado. Recorre las rutas en el orden en que se registraron:
 
 - `None`: la ruta no coincide; se prueba la siguiente.
 - `ModuleRequest`: se despacha esa solicitud al módulo asociado a la ruta.

@@ -12,12 +12,21 @@ responsabilidad se divide entre contratos, registro, ciclo de vida y despacho.
 5. Usar `dispatch` o `dispatch_routed`.
 6. Llamar a `stop` al terminar, normalmente desde un bloque `finally`.
 
-No se deben registrar módulos ni rutas mientras el Core está iniciado. El Core
-no impone un formato sintáctico a los identificadores, acciones o eventos: son
-cadenas sensibles a mayúsculas y minúsculas. Como convención del proyecto, se
-recomienda usar `snake_case` para `module_id` y acciones, y nombres de evento
-con espacio de nombres separados por puntos, como `chat.chunk`. Las rutas y
-los consumidores deben acordar los nombres y el contenido de cada payload.
+No se deben registrar módulos ni rutas mientras el Core está iniciado. Los
+identificadores deben ser texto no vacío y no tener espacios externos; las
+acciones y nombres de evento también deben ser texto no vacío. Todos son
+sensibles a mayúsculas y minúsculas. Como convención del proyecto, se recomienda
+usar `snake_case` para `module_id`, acciones simples en `snake_case` y acciones
+compuestas con segmentos separados por puntos, como `profile.get` o
+`search.begin`. Los nombres de evento usan el mismo estilo compuesto, como
+`chat.chunk`. Los payloads se copian superficialmente y se exponen como mapas
+de solo lectura.
+
+El Core es intencionalmente independiente de los módulos de THANIA: no carga
+preferencias de modelos ni conoce sus bases de datos. El lanzador compone esas
+dependencias e inyecta despachadores cuando un módulo necesita solicitar
+operaciones de otro. Así, la conversación y los controles de búsqueda laboral
+usan `Core.dispatch` en vez de invocar directamente métodos de otro módulo.
 
 ## Ejemplo mínimo
 

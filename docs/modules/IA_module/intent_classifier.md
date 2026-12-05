@@ -1,7 +1,7 @@
 # `modules/IA_module/intent_classifier.py` — intención multimedia
 
 Este archivo define el tipo `MediaIntent`, el alias `MediaAction` y la función
-`detectar_intencion_media(texto)`.
+`detectar_intencion_media(texto, model=None)`.
 
 ## Tipos y nombres de acción
 
@@ -13,7 +13,8 @@ devuelve recortada con `strip()`.
 
 La función normaliza el texto solo para buscar palabras candidatas relacionadas
 con música, reproducción o YouTube. Si no encuentra ninguna, devuelve `None`
-sin invocar Ollama. Si hay candidata, solicita al modelo `gemma3:4b` que
+sin invocar Ollama. Si hay candidata, solicita al modelo de clasificación
+seleccionado en **Modelos de IA** que
 devuelva un objeto JSON según el esquema:
 
 - `intent`: `chat`, `play_music` o `youtube_search`.
