@@ -33,7 +33,7 @@ Todas las acciones requieren contexto iniciado. Si no existe, se lanza
   módulo de memoria y emite el resultado como `chat.chunk`. En ausencia de un
   despachador, conserva compatibilidad con el acceso directo configurado.
   Si se detectan peticiones de música, registra la acción en el historial y
-  emite un `music.enqueue_youtube` con `query`, `track` y `artist` por cada
+  emite un `music.enqueue` con `query`, `track` y `artist` por cada
   orden explícita para conservar su secuencia en la cola. Los controles
   emiten `music.pause`, `music.resume`, `music.stop` o `music.volume`; el
   evento de volumen lleva `level`. Si no se detecta una acción, transmite cada

@@ -33,7 +33,10 @@ def servidor_activo():
         return False
 
 
-def iniciar_ollama() -> subprocess.Popen | None:
+def iniciar_ollama(
+    *,
+    cancel_event: threading.Event | None = None,
+) -> subprocess.Popen | None:
     """Inicia Ollama si no está activo y espera a que el servidor responda.
 
     Returns:
@@ -46,6 +49,8 @@ def iniciar_ollama() -> subprocess.Popen | None:
     """
     global _PROCESO_OLLAMA
     with _BLOQUEO_OLLAMA:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("El arranque de Ollama fue cancelado")
         if servidor_activo():
             log_process("ollama.server", "Servidor local ya activo", status="OK")
             return None
@@ -72,7 +77,18 @@ def iniciar_ollama() -> subprocess.Popen | None:
         limite = time.monotonic() + TIEMPO_ESPERA_ARRANQUE
         siguiente_aviso = time.monotonic() + 5
         while time.monotonic() < limite:
+            if cancel_event is not None and cancel_event.is_set():
+                log_process(
+                    "ollama.server",
+                    "Arranque cancelado por el cierre de THANIA",
+                    status="WARN",
+                )
+                _terminar_proceso(proceso)
+                raise RuntimeError("El arranque de Ollama fue cancelado")
             if servidor_activo():
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminar_proceso(proceso)
+                    raise RuntimeError("El arranque de Ollama fue cancelado")
                 _PROCESO_OLLAMA = proceso
                 log_process(
                     "ollama.server", "Servidor listo en localhost:11434", status="OK"

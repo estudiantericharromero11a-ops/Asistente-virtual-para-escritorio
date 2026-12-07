@@ -153,6 +153,16 @@ class JobModuleTests(unittest.TestCase):
         database.open.assert_not_called()
         database.close.assert_not_called()
 
+    def test_module_can_share_cancellation_with_lazy_chat_start(self) -> None:
+        cancel_event = threading.Event()
+        module = JobModule(enabled=False, cancel_event=cancel_event)
+
+        module.cancel_search()
+        self.assertTrue(cancel_event.is_set())
+
+        module.begin_request()
+        self.assertFalse(cancel_event.is_set())
+
     def test_search_cancellation_controls_are_dispatched_through_core(self) -> None:
         module = JobModule(enabled=False)
         core = Core()

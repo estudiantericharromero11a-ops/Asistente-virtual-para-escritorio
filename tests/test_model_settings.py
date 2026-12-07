@@ -61,7 +61,7 @@ class ModelSettingsTests(unittest.TestCase):
             ["embed-model"],
         )
 
-    @patch("modules.model_settings.requests.get")
+    @patch("requests.get")
     def test_catalog_reads_and_sorts_models_from_local_ollama(
         self,
         get: Mock,
@@ -81,8 +81,8 @@ class ModelSettingsTests(unittest.TestCase):
         get.assert_called_once()
         response.raise_for_status.assert_called_once()
 
-    @patch("modules.model_settings.requests.post")
-    @patch("modules.model_settings.requests.get")
+    @patch("requests.post")
+    @patch("requests.get")
     def test_catalog_reads_capabilities_for_older_tag_responses(
         self,
         get: Mock,

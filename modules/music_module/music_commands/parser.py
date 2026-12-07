@@ -1,4 +1,4 @@
-"""Parser de comandos rápidos para la cola musical de YouTube."""
+"""Parser de comandos rápidos para el reproductor musical."""
 
 from .models import MusicCommand
 
@@ -13,18 +13,179 @@ def parse_music_command(text: str) -> MusicCommand | None:
 
     if normalized_command == "/play":
         return MusicCommand("play", argument)
+    if normalized_command == "/artist":
+        return MusicCommand("play_artist", argument)
     if normalized_command == "/queue":
-        return MusicCommand("queue", argument) if argument else MusicCommand(
-            "queue_list"
-        )
+        if not argument:
+            return MusicCommand("queue_list")
+        operation, _, queue_argument = argument.partition(" ")
+        operation = operation.casefold()
+        queue_argument = queue_argument.strip()
+        if operation in ("next", "siguiente", "add-next") and queue_argument:
+            return MusicCommand("play_next", queue_argument)
+        if operation in ("clear", "limpiar"):
+            return MusicCommand(
+                "queue_clear",
+                mode="confirmed" if queue_argument.casefold() == "confirmed" else "",
+            )
+        if operation in ("remove", "quitar") and queue_argument.isdecimal():
+            return MusicCommand("queue_remove", queue_argument)
+        if operation in ("move", "mover"):
+            positions = queue_argument.split()
+            if len(positions) == 2 and all(item.isdecimal() for item in positions):
+                return MusicCommand("queue_move", " ".join(positions))
+        return MusicCommand("queue", argument)
     if normalized_command == "/skip" and not argument:
         return MusicCommand("skip")
+    if normalized_command in ("/previous", "/prev") and not argument:
+        return MusicCommand("previous")
+    if normalized_command == "/replay" and not argument:
+        return MusicCommand("replay")
+    if normalized_command == "/repeat" and argument.casefold() in (
+        "on",
+        "off",
+        "track",
+        "playlist",
+        "queue",
+    ):
+        return MusicCommand("repeat", argument.casefold())
+    if normalized_command == "/shuffle" and argument.casefold() in ("on", "off"):
+        return MusicCommand("shuffle", argument.casefold())
+    if normalized_command in ("/pause", "/resume", "/stop") and not argument:
+        return MusicCommand(normalized_command[1:])
+
+    if normalized_command == "/playlist":
+        operation, _, remainder = argument.partition(" ")
+        operation = operation.casefold()
+        remainder = remainder.strip()
+        if operation in ("list", "listar") and not remainder:
+            return MusicCommand("playlist_list")
+        if operation in ("create", "crear") and remainder:
+            return MusicCommand("playlist_create", name=remainder)
+        if operation in ("play", "reproduce") and remainder:
+            return MusicCommand("playlist_play", name=remainder)
+        if operation in ("import", "importar") and remainder:
+            return MusicCommand("playlist_import", remainder)
+        if operation in ("add", "agregar", "añadir", "anadir"):
+            playlist, separator, source = remainder.partition(" -- ")
+            if separator and playlist.strip() and source.strip():
+                return MusicCommand(
+                    "playlist_add",
+                    argument=source.strip(),
+                    name=playlist.strip(),
+                )
+        if operation in ("remove", "quitar", "eliminar"):
+            playlist, separator, source = remainder.partition(" -- ")
+            if separator and playlist.strip() and source.strip():
+                return MusicCommand(
+                    "playlist_remove",
+                    argument=source.strip(),
+                    name=playlist.strip(),
+                )
 
     if normalized_command == "/music":
-        preference_command, _, preference = argument.partition(" ")
-        normalized_preference_command = preference_command.casefold()
-        if normalized_preference_command in ("prefer", "preferencia"):
-            return MusicCommand("remember_preference", preference.strip())
-        if normalized_preference_command in ("preferences", "preferencias"):
+        operation, _, remainder = argument.partition(" ")
+        normalized_operation = operation.casefold()
+        remainder = remainder.strip()
+        if normalized_operation in ("session", "sesion"):
+            session_operation, _, source = remainder.partition(" ")
+            session_operation = session_operation.casefold()
+            source = source.strip()
+            if session_operation in ("start", "iniciar", "inicia"):
+                return MusicCommand("session_start", source)
+            if session_operation in ("continue", "continuar", "continua", "resume"):
+                return MusicCommand("session_continue")
+            if session_operation in ("stop", "detener", "detén", "cancel", "cancelar"):
+                return MusicCommand("session_stop")
+            if session_operation in ("status", "estado") or not session_operation:
+                return MusicCommand("session_status")
+        if normalized_operation in ("prefer", "preferencia"):
+            category, _, value = remainder.partition(" ")
+            categories = {
+                "artist": "artist",
+                "artista": "artist",
+                "genre": "genre",
+                "género": "genre",
+                "genero": "genre",
+                "style": "style",
+                "estilo": "style",
+            }
+            if category.casefold() in categories:
+                return MusicCommand(
+                    "remember_preference",
+                    value.strip(),
+                    mode=categories[category.casefold()],
+                )
+            return MusicCommand("remember_preference", remainder)
+        if normalized_operation in ("feedback", "gusto"):
+            response, separator, track_data = remainder.partition(" -- ")
+            if separator and response.casefold() in ("like", "dislike"):
+                return MusicCommand(
+                    "track_feedback",
+                    track_data.strip(),
+                    mode=response.casefold(),
+                )
+        if normalized_operation in ("forget", "quitar-preferencia"):
+            category, _, value = remainder.partition(" ")
+            categories = {
+                "artist": "artist",
+                "artista": "artist",
+                "genre": "genre",
+                "género": "genre",
+                "genero": "genre",
+                "style": "style",
+                "estilo": "style",
+            }
+            if category.casefold() in categories:
+                return MusicCommand(
+                    "remove_preference",
+                    value.strip(),
+                    mode=categories[category.casefold()],
+                )
+        if normalized_operation in ("preferences", "preferencias"):
             return MusicCommand("list_preferences")
+        if normalized_operation in ("profile", "perfil"):
+            profile_operation, _, profile_name = remainder.partition(" ")
+            profile_operation = profile_operation.casefold()
+            profile_name = profile_name.strip()
+            if profile_operation in ("list", "listar"):
+                if profile_name.startswith("--"):
+                    profile_name = profile_name[2:].strip()
+                if profile_name:
+                    return MusicCommand("profile_favorites", name=profile_name)
+                return MusicCommand("profile_list")
+            if profile_operation in ("favorites", "favoritos") and profile_name:
+                return MusicCommand("profile_favorites", name=profile_name)
+            if profile_operation in ("current", "actual"):
+                return MusicCommand("profile_current")
+            if profile_operation in ("create", "crear") and profile_name:
+                return MusicCommand("profile_create", name=profile_name)
+            if (
+                profile_operation in ("use", "usar", "select", "seleccionar")
+                and profile_name
+            ):
+                return MusicCommand("profile_use", name=profile_name)
+            if not remainder:
+                return MusicCommand("profile_list")
+        if normalized_operation in ("history", "historial"):
+            limit = remainder if remainder else "20"
+            if limit.isdecimal():
+                return MusicCommand("history_list", limit)
+
+    if normalized_command in ("/favorite", "/favorito"):
+        if not argument:
+            return MusicCommand("favorite_toggle")
+        operation, _, query = argument.partition(" ")
+        if operation.casefold() in ("remove", "quitar", "eliminar") and query.strip():
+            return MusicCommand("favorite_remove", query.strip())
+    if normalized_command in ("/favorites", "/favoritos") and not argument:
+        return MusicCommand("favorite_list")
+    if normalized_command in ("/recommend", "/recomendaciones") and not argument:
+        return MusicCommand("recommendations_list")
+    if normalized_command == "/music" and argument.casefold() in (
+        "recommend",
+        "recomendar",
+        "recomendaciones",
+    ):
+        return MusicCommand("recommendations_list")
     return None

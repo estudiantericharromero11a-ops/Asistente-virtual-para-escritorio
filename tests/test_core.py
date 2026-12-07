@@ -1,5 +1,6 @@
 """Pruebas de contratos, despacho y ciclo de vida del Core."""
 
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -15,6 +16,36 @@ def _module(module_id: str) -> Mock:
 
 
 class CoreTests(unittest.TestCase):
+    def test_dispatch_suppresses_success_logs_when_requested_but_keeps_errors(
+        self,
+    ) -> None:
+        core = Core()
+        module = _module("music")
+        core.register_module(module)
+
+        with patch("core.lifecycle.log_process"), patch(
+            "core.registry.log_process"
+        ), patch("core.dispatcher.log_process") as dispatch_log:
+            core.start()
+            core.dispatch(
+                "music",
+                ModuleRequest("player_state"),
+                log_request=False,
+            )
+            module.handle.side_effect = RuntimeError("unavailable")
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                core.dispatch(
+                    "music",
+                    ModuleRequest("player_state"),
+                    log_request=False,
+                )
+            core.stop()
+
+        self.assertEqual(
+            [call.kwargs.get("status") for call in dispatch_log.call_args_list],
+            ["ERROR"],
+        )
+
     def test_payloads_are_copied_and_read_only(self) -> None:
         original = {"value": "before"}
         request = ModuleRequest("run", original)
@@ -53,17 +84,22 @@ class CoreTests(unittest.TestCase):
             "core.registry.log_process"
         ), patch("core.dispatcher.log_process"):
             core.start()
+            self.assertFalse(core.is_module_active("first"))
+            core.dispatch("first", ModuleRequest("run"))
+            core.dispatch("second", ModuleRequest("run"))
             with self.assertRaises(ExceptionGroup):
                 core.stop()
 
-            with self.assertRaisesRegex(RuntimeError, "no está iniciado"):
-                core.dispatch("first", ModuleRequest("run"))
+            self.assertFalse(core.is_module_active("first"))
+            self.assertTrue(core.is_module_active("second"))
+            core.dispatch("first", ModuleRequest("run"))
             core.dispatch("second", ModuleRequest("run"))
             core.stop()
-            first.stop.assert_called_once()
+            self.assertEqual(first.stop.call_count, 2)
             self.assertEqual(second.stop.call_count, 2)
 
             core.start()
+            core.dispatch("second", ModuleRequest("run"))
             core.stop()
 
         self.assertEqual(first.stop.call_count, 2)
@@ -122,6 +158,47 @@ class CoreTests(unittest.TestCase):
             received_events,
             [ModuleEvent("test", "ready")],
         )
+
+    def test_factory_is_called_only_for_the_first_dispatch(self) -> None:
+        core = Core()
+        module = _module("lazy")
+        factory = Mock(return_value=module)
+        core.register_module_factory("lazy", factory)
+
+        with patch("core.lifecycle.log_process"), patch(
+            "core.registry.log_process"
+        ), patch("core.dispatcher.log_process"):
+            core.start()
+            factory.assert_not_called()
+            module.start.assert_not_called()
+
+            response = core.dispatch("lazy", ModuleRequest("run"))
+
+            self.assertEqual(response.payload["module"], "lazy")
+            factory.assert_called_once_with()
+            module.start.assert_called_once_with()
+            core.stop()
+
+    def test_idle_module_is_stopped_and_busy_module_is_retained(self) -> None:
+        core = Core(idle_timeout=0.02)
+        module = _module("background")
+        busy_checks = iter((True, False))
+        module.is_busy.side_effect = lambda: next(busy_checks)
+        stopped = threading.Event()
+        module.stop.side_effect = stopped.set
+        core.register_module(module)
+
+        with patch("core.lifecycle.log_process"), patch(
+            "core.registry.log_process"
+        ), patch("core.dispatcher.log_process"):
+            core.start()
+            core.dispatch("background", ModuleRequest("run"))
+
+            self.assertTrue(stopped.wait(timeout=2))
+            self.assertEqual(module.is_busy.call_count, 2)
+            self.assertFalse(core.is_module_active("background"))
+            module.stop.assert_called_once_with()
+            core.stop()
 
 
 if __name__ == "__main__":

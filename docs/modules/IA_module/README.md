@@ -25,8 +25,11 @@ la selección desde la interfaz.
 El Core debe llamar `start()` antes de `handle()`. El adaptador intenta
 conectarse con el servidor local de Ollama o iniciarlo, y luego crea el
 contexto. Si falla la creación del contexto, intenta detener el proceso de
-Ollama que inició antes de propagar el error. `stop()` cierra únicamente el
-proceso que este adaptador inició y descarta el contexto.
+Ollama que inició antes de propagar el error. `stop()` cierra el proceso
+iniciado por THANIA, si lo hay, y conserva el contexto en memoria para una
+reactivación durante la misma sesión. El contexto se descarta al cerrar la
+aplicación; un servidor de Ollama que ya estuviera activo externamente no se
+detiene al descargar el módulo.
 
 Las operaciones son síncronas y no hay protección de concurrencia en el
 contexto. No se garantiza seguridad entre hilos ni serialización de llamadas

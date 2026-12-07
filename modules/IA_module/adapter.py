@@ -4,10 +4,6 @@ from collections.abc import Callable
 
 from core.contracts import EventHandler, ModuleEvent, ModuleRequest, ModuleResponse
 from core.process_log import log_process, print_stage
-from modules.job_module.intent import (
-    detectar_busqueda_empleo,
-    parse_job_command,
-)
 from modules.memory_module import MemoryModule, is_memory_command
 from modules.model_settings import (
     ModelPreferences,
@@ -61,12 +57,14 @@ class IAModule:
         self._proceso = iniciar_ollama()
         try:
             self._resolve_installed_models()
-            self._contexto = ContextoChat(
-                self._control_generacion,
-                self._memoria,
-                self._model_preferences,
-                memory_dispatcher=self._memory_dispatcher,
-            )
+            if self._contexto is None:
+                self._contexto = ContextoChat(
+                    self._control_generacion,
+                    self._memoria,
+                    self._model_preferences,
+                    memory_dispatcher=self._memory_dispatcher,
+                )
+            self._control_generacion.reiniciar()
             log_process("ia.adapter", "Contexto de conversación preparado", status="OK")
         except Exception as start_error:
             log_process(
@@ -226,19 +224,6 @@ class IAModule:
                     )
                 return ModuleResponse({"text": respuesta_texto})
 
-            comando_empleo = parse_job_command(texto)
-            if comando_empleo is not None:
-                nombre_evento, payload = comando_empleo
-                if emit is not None:
-                    emit(
-                        ModuleEvent(
-                            source=self.module_id,
-                            name=nombre_evento,
-                            payload=payload,
-                        )
-                    )
-                return ModuleResponse({"intent": nombre_evento, "query": ""})
-
             self._control_generacion.reiniciar()
 
             partes = []
@@ -249,37 +234,6 @@ class IAModule:
                 status="RUN",
             )
 
-            consulta_empleo = detectar_busqueda_empleo(
-                texto,
-                model=self._model_preferences.classification_model,
-            )
-            if self._control_generacion.esta_detenida():
-                return ModuleResponse({"text": "Operación detenida."})
-            if consulta_empleo is not None:
-                self._contexto.registrar_accion_externa(
-                    texto,
-                    "job_search",
-                    consulta_empleo or "según el perfil guardado",
-                )
-                print_stage(2, 3, "Buscando ofertas de empleo")
-                log_process(
-                    "ia.adapter",
-                    "Solicitud de búsqueda laboral detectada",
-                    status="OK",
-                )
-                if emit is not None:
-                    emit(
-                        ModuleEvent(
-                            source=self.module_id,
-                            name="jobs.search",
-                            payload={"query": consulta_empleo},
-                        )
-                    )
-                print_stage(3, 3, "Búsqueda enviada al módulo de empleo")
-                return ModuleResponse(
-                    {"intent": "job_search", "query": consulta_empleo}
-                )
-
             intenciones_media = detectar_intenciones_media(
                 texto,
                 model=self._model_preferences.classification_model,
@@ -288,7 +242,7 @@ class IAModule:
                 return ModuleResponse({"text": "Operación detenida."})
             if intenciones_media:
                 eventos_media = {
-                    "play_music": "music.enqueue_youtube",
+                    "play_music": "music.enqueue",
                     "pause_music": "music.pause",
                     "resume_music": "music.resume",
                     "stop_music": "music.stop",
@@ -384,7 +338,7 @@ class IAModule:
         """
         log_process("ia.adapter", "Cerrando el módulo de inteligencia artificial", status="RUN")
         self._control_generacion.solicitar_detencion()
-        detener_ollama(self._proceso)
+        if self._proceso is not None:
+            detener_ollama(self._proceso)
         self._proceso = None
-        self._contexto = None
         log_process("ia.adapter", "Módulo de inteligencia artificial cerrado", status="OK")

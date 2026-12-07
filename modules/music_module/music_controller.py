@@ -1,66 +1,132 @@
-"""Controlador Core para música de YouTube."""
+"""Controlador de búsquedas y reproducción musical de THANIA."""
 
 from __future__ import annotations
 
+import math
+import queue
+import random
 import threading
+import unicodedata
 from collections import deque
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Callable
+from collections.abc import Callable, Mapping
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
 
 from core.contracts import EventHandler, ModuleRequest, ModuleResponse
 from core.process_log import log_process
-from modules.music_module.youtube_config import (
-    save_youtube_api_key,
-    youtube_api_key_is_configured as has_youtube_api_key,
+from modules.music_module.desktop_player import (
+    PlaybackController,
+    Track,
+    iter_playlist_tracks,
+    format_duration,
+    is_long_compilation,
+    iter_tracks,
 )
-if TYPE_CHECKING:
-    from modules.music_module.youtube_player import (
-        YouTubePlayer,
-        YouTubeQueueTrack,
-    )
+from modules.music_module.library import (
+    MusicLibrary,
+    MusicProfile,
+    PlaybackHistoryEntry,
+    music_track_key,
+)
+from modules.music_module.recommendations import build_recommendations
+from modules.music_module.session_manager import MusicSessionManager
+from modules.music_module.music_settings import MusicBehaviorSettings
 
 StatusCallback = Callable[[str], None]
 MusicPreferencesProvider = Callable[[], list[str]]
+SearchJob = (
+    tuple[int, int, str, bool | None, int]
+    | tuple[int, int, str, bool | None, int, bool]
+    | tuple[int, int, str, bool | None, int, bool, bool]
+    | tuple[int, int, str, bool | None, int, bool, bool, bool]
+)
+ARTIST_SEARCH_LIMIT = 10
 
 
 class ThaniaMusicController:
-    """Módulo Core para reproducción de YouTube y controles de audio."""
-
-    module_id = "musica"
+    """Gestiona búsquedas, cola y controles de reproducción de escritorio."""
 
     def __init__(
         self,
         *,
         on_status: StatusCallback | None = None,
+        music_library: MusicLibrary | None = None,
     ) -> None:
         self._status_callback = on_status
+        self._music_library = music_library
         self._started = False
         self._closed = False
-        self._generation = 0
-        self._youtube_player: YouTubePlayer | None = None
-        self._theme_colors: dict[str, str] | None = None
-        self._current_youtube_query: str | None = None
-        self._current_video_id: str | None = None
-        self._queue_sources: deque[tuple[str, int, bool | None]] = deque()
-        self._queue_tracks: deque[tuple[YouTubeQueueTrack, int]] = deque()
+        self._profile_generation = 0
         self._queue_generation = 0
-        self._queue_worker_running = False
+        self._next_request_id = 0
+        self._search_active = 0
+        self._pending_sources: deque[tuple[int, str]] = deque()
+        self._session_search_jobs: dict[int, int] = {}
+        self._playlist_import_jobs: dict[
+            int,
+            tuple[int, int, bool, str],
+        ] = {}
+        self._search_jobs: queue.Queue[SearchJob | None] = queue.Queue()
+        self._search_thread: threading.Thread | None = None
+        self._playback: PlaybackController | None = None
         self._music_preferences_provider: MusicPreferencesProvider | None = None
-        self._activation_ducked = False
-        self._duck_applied = False
+        self._behavior_settings = MusicBehaviorSettings()
+        self._saved_playback_session: dict[str, object] | None = None
+        self._last_mix_is_new_profile = False
+        self._feedback_pending: tuple[Track, str, threading.Timer] | None = None
+        self._queue_clear_confirmation: threading.Timer | None = None
+        self._pending_taste_confirmation: dict[str, object] | None = None
+        self._taste_confirmation_timer: threading.Timer | None = None
+        self._feedback_tracks_since_prompt = 0
+        self._feedback_next_prompt = random.randint(5, 8)
+        self._mix_artist_history: deque[str] = deque(maxlen=20)
+        self._session_duration_minutes = 30
+        self._auto_stop_session_id: int | None = None
+        self._track_contexts: dict[str, str] = {}
+        self._current_track_context = ""
         self._state_lock = threading.RLock()
-        self._playback_lock = threading.RLock()
         self._status_lock = threading.Lock()
+        self._session_manager = MusicSessionManager(
+            self._on_session_limit_reached,
+        )
 
     def start(self) -> None:
-        """Prepara el módulo sin abrir el reproductor de YouTube."""
+        """Inicia los trabajadores sin cargar VLC hasta pedir reproducción."""
         with self._state_lock:
+            if self._started and not self._closed:
+                return
             self._started = True
             self._closed = False
-        log_process("music", "Controlador de música preparado", status="OK")
+            self._queue_generation += 1
+            self._search_jobs = queue.Queue()
+            self._pending_sources.clear()
+            self._search_active = 0
+            self._playback = PlaybackController(
+                on_status=self._notify,
+                on_track_event=self._record_track_event,
+            )
+            if self._music_library is not None:
+                self._behavior_settings = (
+                    self._music_library.load_behavior_settings()
+                )
+                self._session_manager.set_duration(
+                    self._behavior_settings.session_duration_minutes * 60
+                )
+                self._saved_playback_session = (
+                    self._load_saved_playback_session()
+                )
+            self._search_thread = threading.Thread(
+                target=self._search_worker,
+                name="thania-music-search",
+                daemon=True,
+            )
+            self._search_thread.start()
+        log_process("music", "Reproductor de escritorio preparado", status="OK")
+        self._import_legacy_preferences()
 
     def set_status_callback(self, callback: StatusCallback | None) -> None:
-        """Configura el canal para informar estados de reproducción."""
+        """Configura dónde se muestran los estados de música."""
         with self._status_lock:
             self._status_callback = callback
 
@@ -68,196 +134,1567 @@ class ThaniaMusicController:
         self,
         provider: MusicPreferencesProvider | None,
     ) -> None:
-        """Configura la lectura de preferencias guardadas en memoria."""
+        """Configura la lectura de preferencias musicales guardadas."""
         with self._state_lock:
             self._music_preferences_provider = provider
 
-    def set_theme_colors(self, colors: Mapping[str, str]) -> None:
-        """Actualiza el tema del reproductor de YouTube."""
-        theme = dict(colors)
+    def music_behavior_settings(self) -> MusicBehaviorSettings:
+        """Devuelve las reglas musicales actualmente activas."""
         with self._state_lock:
-            if theme == self._theme_colors:
-                return
-            self._theme_colors = theme
-            player = self._youtube_player
-        if player is not None:
-            player.set_theme_colors(theme)
+            return self._behavior_settings
 
-    def set_youtube_api_key(self, api_key: str | None) -> None:
-        """Guarda la clave y la aplica al reproductor activo, si existe."""
-        save_youtube_api_key(api_key)
-        normalized = api_key.strip() if api_key is not None else None
+    def update_music_behavior_settings(
+        self,
+        value: Mapping[str, object],
+    ) -> MusicBehaviorSettings:
+        """Valida, persiste y aplica reglas musicales nuevas."""
+        settings = MusicBehaviorSettings.from_mapping(value)
         with self._state_lock:
-            player = self._youtube_player
-        if player is not None:
-            player.set_api_key(normalized)
+            if self._music_library is not None:
+                self._music_library.save_behavior_settings(settings)
+            self._behavior_settings = settings
+            self._session_manager.set_duration(
+                settings.session_duration_minutes * 60
+            )
+            if not settings.feedback_enabled:
+                pending = self._feedback_pending
+                self._feedback_pending = None
+                if pending is not None:
+                    pending[2].cancel()
+        return settings
 
-    def youtube_api_key_is_configured(self) -> bool:
-        """Indica si hay una clave local sin exponerla a la interfaz."""
-        return has_youtube_api_key()
-
-    def play_youtube(self, query: str) -> None:
-        """Busca y reproduce un video musical en segundo plano."""
-        if not isinstance(query, str) or not query.strip():
-            raise ValueError("La búsqueda de YouTube requiere una canción.")
+    def is_busy(self) -> bool:
+        """Mantiene activo el módulo mientras haya búsquedas, cola o audio."""
         with self._state_lock:
-            if not self._started or self._closed:
-                raise RuntimeError("El controlador de música no está iniciado")
-            self._generation += 1
-            generation = self._generation
-            self._queue_generation += 1
-            queue_generation = self._queue_generation
-            self._queue_sources.clear()
-            self._queue_tracks.clear()
+            if (
+                self._pending_sources
+                or self._search_active
+                or self._playlist_import_jobs
+                or self._session_manager.has_session()
+                or self._feedback_pending is not None
+                or self._pending_taste_confirmation is not None
+            ):
+                return True
+            playback = self._playback
+        return playback is not None and playback.is_busy
 
-        threading.Thread(
-            target=self._play_youtube_worker,
-            args=(query.strip(), generation, queue_generation),
-            name="thania-youtube-search",
-            daemon=True,
-        ).start()
-
-    def enqueue_youtube(
+    def enqueue(
         self,
         source: str,
         *,
         use_preferences: bool | None = None,
+        artist: bool = False,
+        play_next: bool = False,
+        avoid_negative: bool = False,
+        announce: bool = True,
+        allow_longform: bool = False,
     ) -> None:
-        """Añade una búsqueda o enlace a la cola y la inicia si está vacía."""
+        """Busca una canción en segundo plano y la añade a la cola."""
         if not isinstance(source, str) or not source.strip():
-            raise ValueError("La cola de YouTube requiere una canción o un enlace.")
-        if use_preferences is not None and not isinstance(
-            use_preferences,
-            bool,
-        ):
+            raise ValueError("La búsqueda requiere una canción o un enlace.")
+        if use_preferences is not None and not isinstance(use_preferences, bool):
             raise TypeError("use_preferences debe ser booleano.")
+        if not isinstance(artist, bool):
+            raise TypeError("artist debe ser booleano.")
+        if not isinstance(play_next, bool):
+            raise TypeError("play_next debe ser booleano.")
+        if not isinstance(avoid_negative, bool) or not isinstance(announce, bool):
+            raise TypeError("Las opciones de mezcla deben ser booleanas.")
+        if not isinstance(allow_longform, bool):
+            raise TypeError("allow_longform debe ser booleano.")
+        blocked_message = ""
+        query = source.strip()
         with self._state_lock:
-            if not self._started or self._closed:
-                raise RuntimeError("El controlador de música no está iniciado")
-            if (
-                self._current_youtube_query is not None
-                and self._youtube_player is not None
-                and not self._youtube_player.is_active
-            ):
-                self._current_youtube_query = None
-                self._current_video_id = None
-                self._duck_applied = False
-            self._queue_sources.append(
-                (source.strip(), self._queue_generation, use_preferences)
+            self._ensure_started()
+            block = (
+                self._music_library.matching_music_query(query)
+                if self._music_library is not None
+                and not avoid_negative
+                else None
             )
-            should_start = not self._queue_worker_running
-            if should_start:
-                self._queue_worker_running = True
-        if should_start:
-            threading.Thread(
-                target=self._queue_worker,
-                name="thania-youtube-queue",
-                daemon=True,
-            ).start()
+            if block is not None:
+                self._set_pending_taste_confirmation(
+                    {
+                        "kind": "reactivate",
+                        "entity_type": block.entity_type,
+                        "value": block.value,
+                        "source": query,
+                        "phrase": query,
+                    }
+                )
+                blocked_message = (
+                    f"«{block.value}» está bloqueado. "
+                    "¿Quieres desbloquearlo y reproducirlo?"
+                )
+            else:
+                self._cancel_active_session_locked()
+                request_id = self._next_request_id
+                self._next_request_id += 1
+                generation = self._queue_generation
+                self._pending_sources.append((request_id, query))
+                artist_result_limit = (
+                    random.randint(
+                        self._behavior_settings.artist_focus_min,
+                        self._behavior_settings.artist_focus_max,
+                    )
+                    if artist
+                    else 1
+                )
+                self._search_jobs.put(
+                    (
+                        request_id,
+                        generation,
+                        query,
+                        use_preferences,
+                        artist_result_limit,
+                        play_next,
+                        avoid_negative,
+                        allow_longform,
+                    )
+                )
+        if blocked_message:
+            self._notify(blocked_message)
+            return
+        if announce:
+            self._notify(f"Buscando «{query}»…")
 
     def queue_snapshot(self) -> list[str]:
-        """Devuelve las canciones pendientes sin incluir la reproducción actual."""
+        """Devuelve las canciones pendientes, incluidas las búsquedas activas."""
         with self._state_lock:
-            pending_sources = [item[0] for item in self._queue_sources]
-            pending_tracks = [
-                item[0].title or item[0].query
-                for item in self._queue_tracks
+            playback = self._playback
+            pending_sources = [source for _, source in self._pending_sources]
+        if playback is None:
+            return pending_sources
+        state = playback.snapshot()
+        return state["queued"] + pending_sources
+
+    def player_state(self) -> dict[str, object]:
+        """Devuelve el estado reproducible del motor para la interfaz."""
+        with self._state_lock:
+            self._ensure_started()
+            playback = self._playback
+            pending_sources = [source for _, source in self._pending_sources]
+        if playback is None:
+            raise RuntimeError("El reproductor de música no está disponible.")
+        state = playback.snapshot()
+        state["queued"] = state["queued"] + pending_sources
+        with self._state_lock:
+            saved_session = self._saved_playback_session
+        if saved_session is not None and not state["active"]:
+            current_track = saved_session.get("current_track")
+            state["current_track"] = current_track
+            if isinstance(current_track, Mapping):
+                state["title"] = current_track.get("title", "")
+                state["artist"] = current_track.get("artist", "")
+                state["genre"] = current_track.get("genre", "")
+                state["duration"] = current_track.get("duration", 0.0)
+                state["thumbnail_url"] = current_track.get("thumbnail_url")
+            state["elapsed"] = saved_session.get("position_seconds", 0.0)
+            state["paused"] = True
+            pending_searches = saved_session.get("pending_searches", [])
+            state["active"] = bool(
+                current_track is not None
+                or saved_session.get("queued_tracks")
+                or pending_searches
+            )
+            saved_queue = saved_session.get("queued_tracks", [])
+            if isinstance(saved_queue, list):
+                state["queued_tracks"] = saved_queue
+                state["queued"] = [
+                    str(item.get("title", ""))
+                    for item in saved_queue
+                    if isinstance(item, Mapping)
+                ] + pending_sources
+            if isinstance(pending_searches, list):
+                state["queued"] += [
+                    query for query in pending_searches if isinstance(query, str)
+                ]
+            state["history_tracks"] = saved_session.get("history_tracks", [])
+            state["volume"] = saved_session.get("volume", 70)
+            state["repeat_mode"] = saved_session.get("repeat_mode", "off")
+            state["repeat_current"] = state["repeat_mode"] == "track"
+            state["shuffle"] = saved_session.get("shuffle", False)
+            state["can_previous"] = bool(state["history_tracks"])
+        state["profile_name"] = ""
+        state["is_favorite"] = False
+        if self._music_library is not None:
+            state["profile_name"] = self._music_library.active_profile().name
+            state["history_tracks"] = [
+                {
+                    "title": entry.title,
+                    "artist": entry.artist,
+                    "genre": entry.genre,
+                    "outcome": entry.outcome,
+                }
+                for entry in self._music_library.list_history(
+                    20
+                )
             ]
-        return pending_tracks + pending_sources
+            track_key = state.get("track_key")
+            if isinstance(track_key, str) and track_key:
+                state["is_favorite"] = self._music_library.is_favorite(track_key)
+        return state
 
     def skip_playback(self) -> bool:
-        """Salta la canción actual y continúa con la siguiente de la cola."""
-        with self._playback_lock:
-            with self._state_lock:
-                player = self._youtube_player
-                has_current_track = self._current_youtube_query is not None
-            if not has_current_track or player is None:
-                raise RuntimeError("No hay una canción activa para saltar.")
-            if player.is_active or player.is_showing_youtube:
-                player.stop()
-            with self._state_lock:
-                self._current_youtube_query = None
-                self._current_video_id = None
-                self._duck_applied = False
+        """Salta la canción actual y reporta si queda contenido en cola."""
         with self._state_lock:
-            has_next = bool(
-                self._queue_sources
-                or self._queue_tracks
-                or self._queue_worker_running
+            self._ensure_started()
+            playback = self._playback
+            has_pending_search = bool(self._pending_sources)
+        if playback is None:
+            raise RuntimeError("El reproductor de música no está disponible.")
+        state = playback.snapshot()
+        if not state["active"]:
+            raise RuntimeError("No hay una canción activa para saltar.")
+        playback.send("skip")
+        return has_pending_search or bool(state["queued"])
+
+    def reorder_queue(self, source_index: int, target_index: int) -> None:
+        """Cambia el orden de dos canciones pendientes de reproducción."""
+        for value in (source_index, target_index):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError("Las posiciones de la cola deben ser enteras.")
+        with self._state_lock:
+            self._ensure_started()
+            playback = self._playback
+        if playback is None:
+            raise RuntimeError("El reproductor de música no está disponible.")
+        playback.move_queue_item(source_index, target_index)
+
+    def remove_queue_item(self, index: int) -> None:
+        """Quita una canción pendiente de la cola de reproducción."""
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise TypeError("La posición de la cola debe ser entera.")
+        with self._state_lock:
+            self._ensure_started()
+            playback = self._playback
+        if playback is None:
+            raise RuntimeError("El reproductor de música no está disponible.")
+        playback.remove_queue_item(index)
+
+    def move_queue_track_to_front(self, query: str) -> None:
+        index, playback = self._find_queue_track(query)
+        if index != 0:
+            playback.move_queue_item(index, 0)
+
+    def remove_queue_track(self, query: str) -> None:
+        index, playback = self._find_queue_track(query)
+        playback.remove_queue_item(index)
+
+    def _set_pending_taste_confirmation(
+        self,
+        pending: dict[str, object],
+    ) -> None:
+        with self._state_lock:
+            if self._taste_confirmation_timer is not None:
+                self._taste_confirmation_timer.cancel()
+            self._pending_taste_confirmation = pending
+            timer = threading.Timer(
+                30,
+                self._expire_taste_confirmation,
             )
-            should_start = not self._queue_worker_running
-            if should_start:
-                self._queue_worker_running = True
-        if should_start:
-            threading.Thread(
-                target=self._queue_worker,
-                name="thania-youtube-queue",
-                daemon=True,
-            ).start()
-        return has_next
+            timer.daemon = True
+            self._taste_confirmation_timer = timer
+            timer.start()
 
-    def open_youtube_search(self, query: str) -> None:
-        """Busca resultados en segundo plano y muestra la vista integrada."""
-        if not isinstance(query, str) or not query.strip():
-            raise ValueError("La búsqueda de YouTube requiere una canción.")
+    def _expire_taste_confirmation(self) -> None:
         with self._state_lock:
-            if not self._started or self._closed:
-                raise RuntimeError("El controlador de música no está iniciado")
-        threading.Thread(
-            target=self._open_youtube_search_worker,
-            args=(query.strip(),),
-            name="thania-youtube-results",
-            daemon=True,
-        ).start()
+            self._clear_taste_confirmation_locked()
+            self._taste_confirmation_timer = None
 
-    def pause(self) -> None:
-        """Pausa el reproductor actual."""
-        with self._playback_lock:
-            player = self._require_active_player()
-            player.pause()
+    def _clear_taste_confirmation_locked(self) -> None:
+        self._pending_taste_confirmation = None
+        timer = self._taste_confirmation_timer
+        self._taste_confirmation_timer = None
+        if timer is not None:
+            timer.cancel()
 
-    def resume(self) -> None:
-        """Reanuda el reproductor actual."""
-        with self._playback_lock:
-            player = self._require_active_player()
-            player.resume()
+    def apply_taste_adjustment(
+        self,
+        payload: Mapping[str, object],
+    ) -> ModuleResponse:
+        action = payload.get("action")
+        entity_type = payload.get("entity_type", "")
+        reference = payload.get("reference", "")
+        value = payload.get("value", "")
+        scope = payload.get("scope", "")
+        duration_hours = payload.get("duration_hours")
+        intensity = payload.get("intensity", "")
+        phrase = payload.get("phrase", "")
+        position = payload.get("position")
+        ask_scope = payload.get("ask_scope", False)
+        if not isinstance(action, str) or not isinstance(phrase, str):
+            raise ValueError("La orden de ajuste de gustos no es válida.")
+        if action == "pause":
+            self.pause()
+            return ModuleResponse({"text": "Pausada. Cuando quieras, seguimos."})
+        if action == "clarify":
+            return ModuleResponse(
+                {"text": "¿Pauso la música o quito esta canción?"}
+            )
+        if action == "undo":
+            with self._state_lock:
+                pending = self._pending_taste_confirmation
+                if pending is not None:
+                    self._clear_taste_confirmation_locked()
+            if pending is not None:
+                pending_track = pending.get("track")
+                if isinstance(pending_track, Mapping):
+                    return self._restore_taste_track(pending_track)
+                return ModuleResponse(
+                    {"text": "Cancelé el ajuste que estaba esperando confirmación."}
+                )
+            undone = self._require_music_library().undo_last_taste_adjustment()
+            if undone is None:
+                return ModuleResponse(
+                    {"text": "No hay un ajuste musical reciente para deshacer."}
+                )
+            if undone.get("action") == "remove_queue":
+                details = undone.get("details")
+                tracks = (
+                    details.get("tracks", [])
+                    if isinstance(details, Mapping)
+                    else details
+                )
+                if isinstance(tracks, list):
+                    for track in reversed(tracks):
+                        if isinstance(track, Mapping):
+                            self._enqueue_saved_taste_track(track)
+                return ModuleResponse(
+                    {"text": "Deshice el cambio y devolví las canciones a la cola."}
+                )
+            if undone.get("action") == "remove_favorite":
+                return ModuleResponse(
+                    {"text": f"Restauré «{undone['value']}» en tus favoritas."}
+                )
+            if undone.get("action") == "block":
+                details = undone.get("details")
+                removed_tracks = (
+                    details.get("removed_tracks", [])
+                    if isinstance(details, Mapping)
+                    else []
+                )
+                if isinstance(removed_tracks, list):
+                    for track in reversed(removed_tracks):
+                        if isinstance(track, Mapping):
+                            self._enqueue_saved_taste_track(track)
+                return ModuleResponse(
+                    {
+                        "text": (
+                            f"Deshice el bloqueo de {undone['value']}; "
+                            "puede volver a aparecer."
+                        )
+                    }
+                )
+            return ModuleResponse(
+                {
+                    "text": (
+                        f"Deshice el bloqueo de {undone['value']}; "
+                        "puede volver a aparecer."
+                    )
+                }
+            )
+        if action == "restore":
+            with self._state_lock:
+                pending = self._pending_taste_confirmation
+                self._clear_taste_confirmation_locked()
+            track = pending.get("track") if pending is not None else None
+            if not isinstance(track, Mapping):
+                return ModuleResponse(
+                    {"text": "No hay una canción pendiente para restaurar."}
+                )
+            return self._restore_taste_track(track)
+        if action == "confirm_scope":
+            if scope not in ("session", "permanent"):
+                raise ValueError("El alcance de la confirmación no es válido.")
+            return self._confirm_taste_scope(scope)
+        if action == "unblock":
+            if not isinstance(value, str) or not value.strip():
+                return ModuleResponse(
+                    {"text": "Indica qué canción, artista o género desbloqueo."}
+                )
+            if entity_type not in ("song", "artist", "genre"):
+                entity_type = "artist"
+            removed = self._require_music_library().remove_music_block(
+                entity_type=entity_type,
+                value=value,
+                phrase=phrase,
+            )
+            return ModuleResponse(
+                {
+                    "text": (
+                        f"Listo, {value} vuelve a sonar."
+                        if removed
+                        else f"{value} no estaba bloqueado."
+                    )
+                }
+            )
+        if action == "remove_favorite":
+            target = value
+            if reference == "current":
+                state = self.player_state()
+                current = state.get("current_track")
+                if not isinstance(current, Mapping):
+                    return ModuleResponse(
+                        {"text": "No hay una canción actual para quitar de favoritas."}
+                    )
+                target = str(current.get("title", ""))
+            if not isinstance(target, str) or not target.strip():
+                return ModuleResponse(
+                    {"text": "No pude identificar la canción favorita."}
+                )
+            title = self._require_music_library().remove_favorite(target)
+            return ModuleResponse(
+                {"text": f"Ya no está «{title}» en tus favoritas."}
+            )
+        if action not in ("remove", "block"):
+            raise ValueError(f"Ajuste de gustos no soportado: {action}")
+        if entity_type not in ("song", "artist", "genre"):
+            raise ValueError("Indica una canción, artista o género.")
+        if not isinstance(reference, str) or not isinstance(value, str):
+            raise ValueError("La referencia del objetivo debe ser texto.")
+        if not isinstance(scope, str) or not isinstance(phrase, str):
+            raise ValueError("El alcance debe ser texto.")
+        if not isinstance(ask_scope, bool):
+            raise TypeError("ask_scope debe ser booleano.")
+
+        state = self.player_state()
+        resolved_value, target_track, queue_index, error = (
+            self._resolve_taste_target(
+                entity_type,
+                reference,
+                value,
+                position,
+                state,
+            )
+        )
+        if error:
+            return ModuleResponse({"text": error})
+        if not resolved_value:
+            return ModuleResponse(
+                {"text": "No encontré ese objetivo en la música actual."}
+            )
+        if action == "block":
+            if scope not in ("session", "temporary", "permanent"):
+                raise ValueError("El alcance del bloqueo no es válido.")
+            if intensity not in ("soft", "medium", "strong"):
+                intensity = "strong" if scope == "permanent" else "medium"
+            block = self._require_music_library().add_music_block(
+                entity_type=entity_type,
+                value=resolved_value,
+                scope=scope,
+                duration_hours=(
+                    duration_hours
+                    if isinstance(duration_hours, int)
+                    and not isinstance(duration_hours, bool)
+                    else None
+                ),
+                phrase=phrase,
+                intensity=intensity,
+            )
+            _, removed_tracks = self._remove_taste_matches(
+                entity_type,
+                resolved_value,
+                state,
+                queue_index=queue_index,
+            )
+            feedback_ids: list[int] = []
+            if scope == "permanent" and entity_type == "song":
+                feedback_ids = self._record_taste_adjustment_feedback(
+                    [dict(target_track)]
+                    if target_track is not None
+                    else removed_tracks,
+                    response="dislike",
+                    phrase=phrase,
+                )
+            self._require_music_library().attach_block_removed_tracks(
+                entity_type=entity_type,
+                value=resolved_value,
+                tracks=removed_tracks,
+                feedback_ids=feedback_ids,
+            )
+            self._refill_queue_if_needed()
+            if block.expires_at is not None:
+                message = (
+                    f"Entendido, excluiré {resolved_value} durante "
+                    f"{duration_hours} horas."
+                )
+            elif scope == "session":
+                message = (
+                    f"Listo, en esta lista no suena más {resolved_value}."
+                )
+            else:
+                message = (
+                    f"Hecho, no pondré más {resolved_value}. "
+                    "Si cambias de idea, dime «desbloquea»."
+                )
+            return ModuleResponse({"text": message})
+
+        removed_count, removed_tracks = self._remove_taste_matches(
+            entity_type,
+            resolved_value,
+            state,
+            queue_index=queue_index,
+        )
+        if scope == "session":
+            self._require_music_library().add_music_block(
+                entity_type=entity_type,
+                value=resolved_value,
+                scope="session",
+                duration_hours=None,
+                phrase=phrase,
+                intensity="soft",
+            )
+            self._require_music_library().attach_block_removed_tracks(
+                entity_type=entity_type,
+                value=resolved_value,
+                tracks=removed_tracks,
+            )
+            self._refill_queue_if_needed()
+            return ModuleResponse(
+                {
+                    "text": (
+                        f"Listo, {resolved_value} queda fuera de esta lista."
+                    )
+                }
+            )
+        if removed_count == 0:
+            return ModuleResponse(
+                {"text": f"No encontré {resolved_value} en la cola actual."}
+            )
+        feedback_ids = self._record_taste_adjustment_feedback(
+            removed_tracks,
+            response="skip",
+            phrase=phrase,
+        )
+        self._require_music_library().record_taste_adjustment(
+            action="remove_queue",
+            entity_type=entity_type,
+            value=resolved_value,
+            scope="queue",
+            phrase=phrase,
+            details={
+                "tracks": removed_tracks,
+                "feedback_ids": feedback_ids,
+            },
+        )
+        self._refill_queue_if_needed()
+        if ask_scope:
+            self._set_pending_taste_confirmation(
+                {
+                    "entity_type": entity_type,
+                    "value": resolved_value,
+                    "phrase": phrase,
+                    "track": dict(target_track)
+                    if target_track is not None
+                    else None,
+                }
+            )
+            return ModuleResponse(
+                {
+                    "text": (
+                        "Listo, la quité. ¿Solo de esta lista o no la pongo más? "
+                        "Di «solo esta vez» o «no la pongas más»."
+                    )
+                }
+            )
+        return ModuleResponse(
+            {
+                "text": (
+                    f"Listo, quité {removed_count} elemento(s) de la cola."
+                )
+            }
+        )
+
+    def _record_taste_adjustment_feedback(
+        self,
+        tracks: list[dict[str, object]],
+        *,
+        response: str,
+        phrase: str,
+    ) -> list[int]:
+        library = self._music_library
+        if library is None:
+            return []
+        recorded_keys: set[str] = set()
+        feedback_ids: list[int] = []
+        for track in tracks:
+            title = track.get("title")
+            artist = track.get("artist", "")
+            genre = track.get("genre", "")
+            source_id = track.get("source_id")
+            if (
+                not isinstance(title, str)
+                or not title.strip()
+                or not isinstance(artist, str)
+                or not isinstance(genre, str)
+            ):
+                continue
+            track_key = music_track_key(
+                source_id if isinstance(source_id, str) else None,
+                title,
+                artist,
+            )
+            if track_key in recorded_keys:
+                continue
+            recorded_keys.add(track_key)
+            feedback_ids.append(
+                library.record_feedback(
+                    track_key=track_key,
+                    title=title,
+                    artist=artist,
+                    genre=genre,
+                    response=response,
+                    context=phrase,
+                )
+            )
+        return feedback_ids
+
+    def respond_to_taste_confirmation(self, response: object) -> ModuleResponse:
+        if response not in ("yes", "no"):
+            raise ValueError("La respuesta debe ser afirmativa o negativa.")
+        with self._state_lock:
+            pending = self._pending_taste_confirmation
+            if pending is not None and pending.get("kind") == "reactivate":
+                self._clear_taste_confirmation_locked()
+        if pending is None:
+            return ModuleResponse({"handled": False})
+        if pending.get("kind") == "reactivate":
+            value = pending.get("value")
+            source = pending.get("source")
+            entity_type = pending.get("entity_type")
+            if response != "yes":
+                return ModuleResponse(
+                    {
+                        "handled": True,
+                        "text": "De acuerdo, lo mantengo bloqueado.",
+                    }
+                )
+            if (
+                not isinstance(value, str)
+                or not isinstance(source, str)
+                or not isinstance(entity_type, str)
+            ):
+                raise RuntimeError("La solicitud de reactivación está incompleta.")
+            self._require_music_library().remove_music_block(
+                entity_type=entity_type,
+                value=value,
+                phrase=source,
+            )
+            self.enqueue(source, use_preferences=False)
+            return ModuleResponse(
+                {
+                    "handled": True,
+                    "text": f"Desbloqueado. Buscando «{source}».",
+                }
+            )
+        return self._confirm_taste_scope(
+            "session" if response == "yes" else "permanent"
+        )
+
+    def _confirm_taste_scope(self, scope: str) -> ModuleResponse:
+        with self._state_lock:
+            pending = self._pending_taste_confirmation
+            self._clear_taste_confirmation_locked()
+        if pending is None:
+            return ModuleResponse(
+                {"text": "No hay un ajuste pendiente para confirmar."}
+            )
+        if pending.get("kind") == "reactivate":
+            self._set_pending_taste_confirmation(pending)
+            return ModuleResponse(
+                {
+                    "text": (
+                        "Responde «sí» para desbloquearlo o «no» "
+                        "para mantenerlo bloqueado."
+                    )
+                }
+            )
+        entity_type = pending.get("entity_type")
+        value = pending.get("value")
+        phrase = pending.get("phrase")
+        if (
+            not isinstance(entity_type, str)
+            or entity_type not in ("song", "artist", "genre")
+            or not isinstance(value, str)
+            or not isinstance(phrase, str)
+        ):
+            raise RuntimeError("El ajuste de gustos pendiente está incompleto.")
+        if scope == "session":
+            self._require_music_library().add_music_block(
+                entity_type=entity_type,
+                value=value,
+                scope="session",
+                duration_hours=None,
+                phrase=phrase,
+                intensity="soft",
+            )
+            return ModuleResponse(
+                {"text": f"Entendido, {value} queda fuera de esta lista."}
+            )
+        self._require_music_library().add_music_block(
+            entity_type=entity_type,
+            value=value,
+            scope="permanent",
+            duration_hours=None,
+            phrase=phrase,
+            intensity="strong",
+        )
+        track = pending.get("track")
+        feedback_ids: list[int] = []
+        if entity_type == "song" and isinstance(track, Mapping):
+            feedback_ids = self._record_taste_adjustment_feedback(
+                [dict(track)],
+                response="dislike",
+                phrase=phrase,
+            )
+        self._require_music_library().attach_block_removed_tracks(
+            entity_type=entity_type,
+            value=value,
+            tracks=[],
+            feedback_ids=feedback_ids,
+        )
+        return ModuleResponse(
+            {
+                "text": (
+                    f"Anotado, no pondré más {value}. "
+                    "Si cambias de idea, di «desbloquea»."
+                )
+            }
+        )
+
+    def _restore_taste_track(
+        self,
+        track: Mapping[str, object],
+    ) -> ModuleResponse:
+        self._enqueue_saved_taste_track(track)
+        return ModuleResponse({"text": "De acuerdo, la devolví a la cola."})
+
+    def _enqueue_saved_taste_track(
+        self,
+        track: Mapping[str, object],
+    ) -> None:
+        source = track.get("source_url")
+        source_id = track.get("source_id")
+        if not isinstance(source, str) or not source.strip():
+            source = (
+                f"https://www.youtube.com/watch?v={source_id}"
+                if isinstance(source_id, str) and source_id
+                else " ".join(
+                    part
+                    for part in (
+                        str(track.get("title", "")),
+                        str(track.get("artist", "")),
+                    )
+                    if part
+                )
+            )
+        if not source.strip():
+            raise ValueError("No puedo restaurar una canción sin una búsqueda.")
+        self.enqueue(source, use_preferences=False, play_next=True)
+
+    def _resolve_taste_target(
+        self,
+        entity_type: str,
+        reference: str,
+        value: str,
+        position: object,
+        state: Mapping[str, object],
+    ) -> tuple[str, Mapping[str, object] | None, int | None, str]:
+        current = state.get("current_track")
+        queued = state.get("queued_tracks", [])
+        history = state.get("history_tracks", [])
+        queued_tracks = queued if isinstance(queued, list) else []
+        history_tracks = history if isinstance(history, list) else []
+
+        if reference == "name" and entity_type in ("artist", "genre"):
+            return value.strip(), None, None, ""
+        if reference == "position":
+            if (
+                isinstance(position, bool)
+                or not isinstance(position, int)
+                or position < 1
+                or position > len(queued_tracks)
+            ):
+                return "", None, None, "No existe esa posición en la cola."
+            candidate = queued_tracks[position - 1]
+            queue_index = position - 1
+        elif reference == "next":
+            if not queued_tracks:
+                return "", None, None, "No hay una siguiente canción en la cola."
+            candidate = queued_tracks[0]
+            queue_index = 0
+        elif reference == "previous":
+            if not history_tracks:
+                library_history = self._require_music_library().list_history(100)
+                if not library_history:
+                    return "", None, None, "No hay una canción anterior en el historial."
+                entry = library_history[0]
+                candidate = {
+                    "title": entry.title,
+                    "artist": entry.artist,
+                    "genre": entry.genre,
+                }
+            else:
+                candidate = history_tracks[-1]
+            queue_index = None
+        elif reference == "current":
+            if not isinstance(current, Mapping):
+                return "", None, None, "No hay una canción sonando ahora."
+            candidate = current
+            queue_index = None
+        elif reference == "name" and entity_type == "song":
+            needle = _normalize_music_text(value)
+            candidates: list[tuple[Mapping[str, object], int | None]] = []
+            if isinstance(current, Mapping):
+                candidates.append((current, None))
+            candidates.extend(
+                (track, index)
+                for index, track in enumerate(queued_tracks)
+                if isinstance(track, Mapping)
+            )
+            candidates.extend(
+                (track, None)
+                for track in history_tracks
+                if isinstance(track, Mapping)
+            )
+            library_history = self._require_music_library().list_history(100)
+            candidates.extend(
+                (
+                    {
+                        "title": entry.title,
+                        "artist": entry.artist,
+                        "genre": entry.genre,
+                    },
+                    None,
+                )
+                for entry in library_history
+            )
+            matches = [
+                (track, index)
+                for track, index in candidates
+                if needle
+                and needle in _normalize_music_text(
+                    str(track.get("title", ""))
+                )
+            ]
+            unique = {
+                (
+                    _normalize_music_text(str(track.get("title", ""))),
+                    _normalize_music_text(str(track.get("artist", ""))),
+                )
+                for track, _ in matches
+            }
+            if not matches:
+                return "", None, None, f"No encontré «{value}» en cola o historial."
+            if len(unique) > 1:
+                return "", None, None, (
+                    f"Encontré varias canciones con «{value}». "
+                    "Indícame el título completo."
+                )
+            candidate, queue_index = matches[0]
+        else:
+            return value.strip(), None, None, ""
+        if not isinstance(candidate, Mapping):
+            return "", None, None, "No pude identificar esa canción."
+        field = {
+            "song": "title",
+            "artist": "artist",
+            "genre": "genre",
+        }[entity_type]
+        resolved_value = candidate.get(field, "")
+        if not isinstance(resolved_value, str) or not resolved_value.strip():
+            return "", None, None, "No pude identificar el objetivo musical."
+        return resolved_value.strip(), candidate, queue_index, ""
+
+    def _remove_taste_matches(
+        self,
+        entity_type: str,
+        value: str,
+        state: Mapping[str, object],
+        *,
+        queue_index: int | None = None,
+    ) -> tuple[int, list[dict[str, object]]]:
+        current = state.get("current_track")
+        queued = state.get("queued_tracks", [])
+        queued_tracks = queued if isinstance(queued, list) else []
+        if queue_index is not None:
+            indices = [queue_index]
+        else:
+            indices = [
+                index
+                for index, track in enumerate(queued_tracks)
+                if isinstance(track, Mapping)
+                and _music_track_matches(entity_type, value, track)
+            ]
+        removed_tracks: list[dict[str, object]] = []
+        current_matches = (
+            isinstance(current, Mapping)
+            and _music_track_matches(entity_type, value, current)
+        )
+        if current_matches and isinstance(current, Mapping):
+            removed_tracks.append(dict(current))
+        removed_tracks.extend(
+            dict(queued_tracks[index])
+            for index in indices
+            if 0 <= index < len(queued_tracks)
+            and isinstance(queued_tracks[index], Mapping)
+        )
+        for index in reversed(indices):
+            self.remove_queue_item(index)
+        removed_count = len(removed_tracks)
+        if current_matches:
+            self.skip_playback()
+        return removed_count, removed_tracks
+
+    def _refill_queue_if_needed(self) -> None:
+        state = self.player_state()
+        queued_tracks = state.get("queued_tracks", [])
+        queued_count = len(queued_tracks) if isinstance(queued_tracks, list) else 0
+        with self._state_lock:
+            queued_count += len(self._pending_sources)
+            status, session_id, _ = self._session_manager.status()
+        if status == "awaiting_confirmation":
+            return
+        needed = max(0, 5 - queued_count)
+        if not needed:
+            return
+        sources = self._recommendation_sources()[:needed]
+        if not sources:
+            sources = [f"canciones populares {self._behavior_settings.region}"]
+        if status == "active" and session_id is not None:
+            with self._state_lock:
+                for source in sources:
+                    self._enqueue_session_search_locked(session_id, source)
+        else:
+            for source in sources:
+                self.enqueue(
+                    source,
+                    use_preferences=False,
+                    avoid_negative=True,
+                    announce=False,
+                )
+
+    def record_feedback_for_track(
+        self,
+        title: str,
+        artist: str,
+        genre: str,
+        response: str,
+    ) -> None:
+        """Guarda un like o dislike sobre cualquier pista de la cola o historial."""
+        if response not in ("like", "dislike"):
+            raise ValueError("El feedback debe ser like o dislike.")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("La canción debe tener un título válido.")
+        if not isinstance(artist, str) or not isinstance(genre, str):
+            raise TypeError("El artista y el género deben ser texto.")
+        library = self._require_music_library()
+        with self._state_lock:
+            context = self._current_track_context
+        library.record_feedback(
+            track_key=music_track_key(None, title.strip(), artist.strip()),
+            title=title.strip(),
+            artist=artist.strip(),
+            genre=genre.strip(),
+            response=response,
+            context=context,
+        )
+
+    def _find_queue_track(self, query: str) -> tuple[int, PlaybackController]:
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("Indica el nombre de una canción de la cola.")
+        with self._state_lock:
+            self._ensure_started()
+            playback = self._playback
+        if playback is None:
+            raise RuntimeError("El reproductor de música no está disponible.")
+        normalized_query = query.casefold().strip()
+        queued_tracks = playback.snapshot().get("queued_tracks", [])
+        if not isinstance(queued_tracks, list):
+            raise RuntimeError("No pude leer las canciones de la cola.")
+        matches = [
+            index
+            for index, track in enumerate(queued_tracks)
+            if isinstance(track, Mapping)
+            and isinstance(track.get("title"), str)
+            and normalized_query in track["title"].casefold()
+        ]
+        if not matches:
+            raise ValueError(f"No encontré «{query}» en la cola.")
+        if len(matches) > 1:
+            raise ValueError(
+                f"Hay varias canciones con «{query}»; indica una posición."
+            )
+        return matches[0], playback
+
+    def clear_queue(self) -> None:
+        """Vacía las búsquedas pendientes y las pistas aún no reproducidas."""
+        with self._state_lock:
+            self._ensure_started()
+            session_id = self._session_manager.cancel()
+            self._queue_generation += 1
+            self._pending_sources.clear()
+            self._session_search_jobs.clear()
+            playback = self._playback
+        if playback is None:
+            raise RuntimeError("El reproductor de música no está disponible.")
+        if session_id is not None:
+            playback.end_session(session_id)
+        playback.clear_queue()
+
+    def request_queue_clear(self, confirmed: bool = False) -> ModuleResponse:
+        """Pide confirmación antes de vaciar la cola cuando así está configurado."""
+        if not isinstance(confirmed, bool):
+            raise TypeError("La confirmación de la cola debe ser booleana.")
+        with self._state_lock:
+            if self._behavior_settings.confirm_clear_queue and not confirmed:
+                if self._queue_clear_confirmation is not None:
+                    return ModuleResponse(
+                        {
+                            "confirmation_required": True,
+                            "text": "¿Confirmas que vacíe las canciones pendientes?",
+                        }
+                    )
+                timer = threading.Timer(
+                    15,
+                    self._expire_queue_clear_confirmation,
+                )
+                timer.daemon = True
+                self._queue_clear_confirmation = timer
+                timer.start()
+                return ModuleResponse(
+                    {
+                        "confirmation_required": True,
+                        "text": "¿Confirmas que vacíe las canciones pendientes?",
+                    }
+                )
+        self.clear_queue()
+        return ModuleResponse(
+            {"confirmation_required": False, "text": "Vacié las canciones pendientes."}
+        )
+
+    def respond_to_queue_clear(self, confirmed: bool) -> ModuleResponse:
+        """Aplica o cancela una confirmación activa para vaciar la cola."""
+        if not isinstance(confirmed, bool):
+            raise TypeError("La confirmación de la cola debe ser booleana.")
+        with self._state_lock:
+            timer = self._queue_clear_confirmation
+            if timer is None:
+                return ModuleResponse({"handled": False})
+            self._queue_clear_confirmation = None
+            timer.cancel()
+        if confirmed:
+            self.clear_queue()
+            return ModuleResponse(
+                {"handled": True, "text": "Vacié las canciones pendientes."}
+            )
+        return ModuleResponse(
+            {"handled": True, "text": "De acuerdo, conservé la cola."}
+        )
+
+    def previous_playback(self) -> None:
+        """Vuelve a reproducir la canción anterior del historial."""
+        with self._state_lock:
+            self._ensure_started()
+            playback = self._playback
+            profile_generation = self._profile_generation
+        if playback is None:
+            raise RuntimeError("El reproductor de música no está disponible.")
+        if not playback.snapshot()["can_previous"]:
+            raise ValueError("No hay una canción anterior para reproducir.")
+        with self._state_lock:
+            if profile_generation != self._profile_generation:
+                raise ValueError("El perfil cambió; no hay una canción anterior.")
+            playback.send("previous")
+
+    def replay_last(self) -> None:
+        """Vuelve a reproducir la última canción que terminó."""
+        with self._state_lock:
+            self._ensure_started()
+            playback = self._playback
+            profile_generation = self._profile_generation
+        if playback is None:
+            raise RuntimeError("El reproductor de música no está disponible.")
+        if not playback.snapshot()["can_replay"]:
+            raise ValueError("No hay una canción terminada para repetir.")
+        with self._state_lock:
+            if profile_generation != self._profile_generation:
+                raise ValueError("El perfil cambió; no hay una canción para repetir.")
+            playback.send("replay")
+
+    def set_repeat_current(self, enabled: bool) -> None:
+        """Activa o desactiva el bucle de la canción en reproducción."""
+        if not isinstance(enabled, bool):
+            raise TypeError("El estado de repetición debe ser booleano.")
+        self._send_control("repeat", enabled)
+
+    def set_repeat_mode(self, mode: str) -> None:
+        """Configura repetición apagada, de pista o de cola."""
+        if mode not in ("off", "track", "playlist"):
+            raise ValueError("La repetición debe ser off, track o playlist.")
+        self._send_control("repeat_mode", mode)
+
+    def set_shuffle(self, enabled: bool) -> None:
+        """Activa o desactiva el orden aleatorio de las canciones pendientes."""
+        if not isinstance(enabled, bool):
+            raise TypeError("El estado aleatorio debe ser booleano.")
+        self._send_control("shuffle", enabled)
+
+    def play_playlist(self, name: str, *, shuffle: bool = False) -> int:
+        """Encola las búsquedas guardadas de una playlist local."""
+        if not isinstance(shuffle, bool):
+            raise TypeError("El estado aleatorio debe ser booleano.")
+        with self._state_lock:
+            library = self._require_music_library()
+            entries = library.get_entries(name)
+            if not entries:
+                raise ValueError(f"La playlist «{name}» está vacía.")
+            if shuffle:
+                random.shuffle(entries)
+            self.set_shuffle(shuffle)
+            for entry in entries:
+                self.enqueue(
+                    entry.source,
+                    use_preferences=False,
+                    allow_longform=True,
+                )
+        return len(entries)
+
+    def import_youtube_playlist(
+        self,
+        source: str,
+        *,
+        save_as_favorites: bool = False,
+        profile_name: str | None = None,
+    ) -> None:
+        """Importa una playlist al perfil activo o guarda sus canciones como favoritas."""
+        playlist_url = _validate_youtube_playlist_url(source)
+        if not isinstance(save_as_favorites, bool):
+            raise TypeError("save_as_favorites debe ser booleano.")
+        if profile_name is not None and (
+            not isinstance(profile_name, str) or not profile_name.strip()
+        ):
+            raise ValueError("El nombre del perfil no puede estar vacío.")
+        with self._state_lock:
+            self._ensure_started()
+            library = self._require_music_library()
+            active_profile = library.active_profile()
+            target_profile = active_profile
+            if profile_name is not None:
+                target_profile = _find_music_profile(
+                    library.list_profiles(),
+                    profile_name,
+                )
+                if target_profile is None:
+                    raise ValueError(
+                        f"No existe el perfil musical «{profile_name.strip()}»."
+                    )
+            request_id = self._next_request_id
+            self._next_request_id += 1
+            generation = self._queue_generation
+            self._playlist_import_jobs[request_id] = (
+                self._profile_generation,
+                target_profile.id,
+                save_as_favorites,
+                target_profile.name,
+            )
+            self._search_jobs.put(
+                (request_id, generation, playlist_url, False, 1)
+            )
+
+    def seek(self, position: float) -> None:
+        """Mueve la reproducción a una posición expresada en segundos."""
+        if (
+            isinstance(position, bool)
+            or not isinstance(position, (int, float))
+            or not math.isfinite(position)
+            or position < 0
+        ):
+            raise ValueError("La posición debe ser un tiempo válido.")
+        self._send_control("seek", round(position * 1000))
 
     def stop_playback(self) -> None:
-        """Detiene la reproducción actual y descarta las canciones pendientes."""
+        """Pausa el audio conservando canción, posición, cola e historial."""
         with self._state_lock:
-            self._generation += 1
+            self._ensure_started()
+            playback = self._playback
+        if playback is not None:
+            playback.send("pause")
+
+    def start_session(
+        self,
+        source: str | None = None,
+        *,
+        duration_minutes: int | None = None,
+        auto_stop: bool = False,
+    ) -> tuple[int, int] | None:
+        """Inicia una sesión limitada con una búsqueda o sugerencias del perfil."""
+        if source is not None and (not isinstance(source, str) or not source.strip()):
+            raise ValueError("La búsqueda de la sesión no puede estar vacía.")
+        if duration_minutes is not None and (
+            not isinstance(duration_minutes, int)
+            or isinstance(duration_minutes, bool)
+            or not 1 <= duration_minutes <= 720
+        ):
+            raise ValueError("La duración debe estar entre 1 y 720 minutos.")
+        if not isinstance(auto_stop, bool):
+            raise TypeError("auto_stop debe ser booleano.")
+        with self._state_lock:
+            self._ensure_started()
+            if self._music_library is not None:
+                self._music_library.clear_session_music_blocks()
+            if source is None:
+                sources = self._recommendation_sources()
+                if not sources:
+                    sources = [
+                        f"canciones populares "
+                        f"{self._behavior_settings.region}"
+                    ]
+            else:
+                sources = [source.strip()]
+            if not sources:
+                return None
+            self._cancel_active_session_locked()
+            library = self._music_library
+            seen_track_keys = (
+                library.recent_track_keys()
+                if library is not None
+                else set()
+            )
+            session_id = self._session_manager.start(
+                sources,
+                seen_track_keys=seen_track_keys,
+                duration_seconds=(
+                    duration_minutes * 60
+                    if duration_minutes is not None
+                    else None
+                ),
+            )
+            self._session_duration_minutes = (
+                duration_minutes
+                if duration_minutes is not None
+                else self._behavior_settings.session_duration_minutes
+            )
+            self._auto_stop_session_id = (
+                session_id if auto_stop else None
+            )
             self._queue_generation += 1
-            self._queue_sources.clear()
-            self._queue_tracks.clear()
-        with self._playback_lock:
-            with self._state_lock:
-                player = self._youtube_player
-            if player is not None and (
-                player.is_active or player.is_showing_youtube
-            ):
-                player.stop()
-            with self._state_lock:
-                self._current_youtube_query = None
-                self._current_video_id = None
-                self._duck_applied = False
+            self._pending_sources.clear()
+            playback = self._playback
+            if playback is None:
+                self._session_manager.cancel()
+                raise RuntimeError("El reproductor de música no está disponible.")
+            playback.begin_session(session_id)
+            for query in sources:
+                self._enqueue_session_search_locked(session_id, query)
+        return session_id, len(sources)
 
-    def set_volume(self, level: int) -> None:
-        """Establece el volumen del reproductor activo entre 0 y 100."""
-        if not isinstance(level, int) or isinstance(level, bool):
-            raise TypeError("El volumen debe ser un entero")
-        if not 0 <= level <= 100:
-            raise ValueError("El volumen debe estar entre 0 y 100")
-        with self._playback_lock:
-            player = self._require_active_player()
-            player.set_volume(level)
-
-    def duck_audio(self, enable: bool) -> None:
-        """Atenúa el audio al 20% y restaura el volumen previo."""
-        if not isinstance(enable, bool):
-            raise TypeError("El estado de atenuación debe ser booleano")
+    def play_personalized(self) -> str:
+        """Busca música a partir de las señales guardadas del perfil activo."""
         with self._state_lock:
-            self._activation_ducked = enable
-        self._apply_duck_state()
+            self._ensure_started()
+            library = self._music_library
+            provider = self._music_preferences_provider
+            settings = self._behavior_settings
+        state = self.player_state()
+        if state["active"] and state["paused"] and settings.resume_session:
+            self.resume()
+            return ""
+
+        if library is not None:
+            library.clear_session_music_blocks()
+        self._last_mix_is_new_profile = False
+        sources: list[str] = []
+        if library is not None:
+            self._import_legacy_preferences()
+            preferences = library.list_preferences()
+            favorites = library.list_favorites()
+            history = library.list_history(100)
+            feedback = library.list_feedback(100)
+            sources = self._personalized_mix_sources(
+                preferences,
+                favorites,
+                history,
+                feedback,
+                settings,
+            )
+            self._last_mix_is_new_profile = not (
+                preferences or favorites or history or feedback
+            )
+
+        if not sources and provider is not None:
+            preferences = provider()
+            sources = [
+                value.strip()
+                for value in preferences
+                if isinstance(value, str) and value.strip()
+            ][: settings.mix_length]
+            if not sources:
+                self._last_mix_is_new_profile = True
+        if not sources:
+            sources = [f"canciones populares {settings.region}"]
+
+        with self._state_lock:
+            self._mix_artist_history.clear()
+            recent_artist_entries = (
+                library.list_history(max(1, settings.artist_cooldown))
+                if library is not None and settings.artist_cooldown
+                else []
+            )
+            for entry in reversed(recent_artist_entries):
+                if entry.artist:
+                    self._mix_artist_history.append(
+                        entry.artist.casefold().strip()
+                    )
+        for index, source in enumerate(sources):
+            self.enqueue(
+                source,
+                use_preferences=False,
+                avoid_negative=True,
+                announce=index == 0,
+            )
+        return sources[0]
+
+    @staticmethod
+    def _personalized_mix_sources(
+        preferences: list[object],
+        favorites: list[object],
+        history: list[PlaybackHistoryEntry],
+        feedback: list[object],
+        settings: MusicBehaviorSettings,
+    ) -> list[str]:
+        profile_candidates: list[tuple[str, str]] = []
+        discovery_candidates: list[tuple[str, str]] = []
+        surprise_candidates: list[tuple[str, str]] = [
+            (f"canciones populares {settings.region}", ""),
+            (f"éxitos variados {settings.region}", ""),
+        ]
+        known_genres: list[str] = []
+        known_artists: list[str] = []
+
+        def append_unique(
+            target: list[tuple[str, str]],
+            query: str,
+            artist: str = "",
+        ) -> None:
+            cleaned_query = " ".join(query.split()).strip()
+            cleaned_artist = " ".join(artist.split()).strip()
+            if cleaned_query and all(
+                cleaned_query.casefold() != existing.casefold()
+                for existing, _ in profile_candidates
+                + discovery_candidates
+                + surprise_candidates
+                + target
+            ):
+                target.append((cleaned_query, cleaned_artist))
+
+        for preference in preferences:
+            category = getattr(preference, "category", "")
+            value = getattr(preference, "value", "")
+            if not isinstance(value, str) or not value.strip():
+                continue
+            if category == "artist":
+                artist = value.strip()
+                known_artists.append(artist)
+                append_unique(profile_candidates, artist, artist)
+            elif category in ("genre", "style"):
+                genre = value.strip()
+                known_genres.append(genre)
+                append_unique(profile_candidates, genre)
+
+        for favorite in favorites:
+            title = getattr(favorite, "title", "")
+            artist = getattr(favorite, "artist", "")
+            genre = getattr(favorite, "genre", "")
+            if isinstance(genre, str) and genre.strip():
+                known_genres.append(genre.strip())
+            if isinstance(artist, str) and artist.strip():
+                known_artists.append(artist.strip())
+            if isinstance(title, str) and title.strip():
+                query = " ".join(
+                    part
+                    for part in (
+                        title.strip(),
+                        artist.strip() if isinstance(artist, str) else "",
+                    )
+                    if part
+                )
+                append_unique(
+                    profile_candidates,
+                    query,
+                    artist if isinstance(artist, str) else "",
+                )
+
+        for entry in feedback:
+            title = getattr(entry, "title", "")
+            artist = getattr(entry, "artist", "")
+            genre = getattr(entry, "genre", "")
+            response = getattr(entry, "response", "")
+            if response not in ("like", "like_strong"):
+                continue
+            if isinstance(genre, str) and genre.strip():
+                known_genres.append(genre.strip())
+            if isinstance(artist, str) and artist.strip():
+                known_artists.append(artist.strip())
+            if isinstance(title, str) and title.strip():
+                query = " ".join(
+                    part
+                    for part in (
+                        title.strip(),
+                        artist.strip() if isinstance(artist, str) else "",
+                    )
+                    if part
+                )
+                append_unique(
+                    profile_candidates,
+                    query,
+                    artist if isinstance(artist, str) else "",
+                )
+
+        for entry in history:
+            if entry.outcome not in ("completed", "skipped"):
+                continue
+            if (
+                entry.outcome == "skipped"
+                and entry.duration > 0
+                and entry.played_seconds / entry.duration < 0.5
+            ):
+                continue
+            if entry.genre:
+                known_genres.append(entry.genre)
+            if entry.artist:
+                known_artists.append(entry.artist)
+            query = " ".join(
+                part for part in (entry.title, entry.artist) if part
+            )
+            append_unique(profile_candidates, query, entry.artist)
+
+        for artist in known_artists:
+            append_unique(
+                discovery_candidates,
+                f"música parecida a {artist}",
+            )
+        for genre in known_genres:
+            append_unique(
+                discovery_candidates,
+                f"nuevos artistas de {genre}",
+            )
+        for genre in (
+            "vallenato",
+            "salsa",
+            "cumbia",
+            "pop latino",
+            "reguetón",
+        ):
+            append_unique(
+                discovery_candidates,
+                f"{genre} canciones populares",
+            )
+            surprise_query = f"{genre} éxitos de {settings.region}"
+            if all(
+                surprise_query.casefold() != existing.casefold()
+                for existing, _ in surprise_candidates
+            ):
+                surprise_candidates.append((surprise_query, ""))
+
+        def take(
+            candidates: list[tuple[str, str]],
+            count: int,
+            chosen: list[str],
+            artist_counts: dict[str, int],
+        ) -> int:
+            if count <= 0:
+                return 0
+            pool = list(candidates)
+            random.shuffle(pool)
+            added = 0
+            chosen_artists: list[str] = []
+            for query, artist in pool:
+                artist_key = artist.casefold()
+                if artist_key:
+                    if (
+                        artist_counts.get(artist_key, 0)
+                        >= settings.artist_repeat_limit
+                        or (
+                            settings.artist_cooldown
+                            and artist_key
+                            in chosen_artists[-settings.artist_cooldown :]
+                        )
+                    ):
+                        continue
+                    artist_counts[artist_key] = (
+                        artist_counts.get(artist_key, 0) + 1
+                    )
+                    chosen_artists.append(artist_key)
+                if query not in chosen:
+                    chosen.append(query)
+                    added += 1
+                if added >= count:
+                    break
+            return added
+
+        chosen: list[str] = []
+        artist_counts: dict[str, int] = {}
+        profile_count = round(
+            settings.mix_length * settings.profile_percent / 100
+        )
+        discovery_count = round(
+            settings.mix_length * settings.discovery_percent / 100
+        )
+        surprise_count = settings.mix_length - profile_count - discovery_count
+        take(profile_candidates, profile_count, chosen, artist_counts)
+        take(discovery_candidates, discovery_count, chosen, artist_counts)
+        take(surprise_candidates, surprise_count, chosen, artist_counts)
+        if len(chosen) < settings.mix_length:
+            for candidates in (
+                profile_candidates,
+                discovery_candidates,
+                surprise_candidates,
+            ):
+                take(
+                    candidates,
+                    settings.mix_length - len(chosen),
+                    chosen,
+                    artist_counts,
+                )
+                if len(chosen) >= settings.mix_length:
+                    break
+        return chosen[: settings.mix_length]
+
+    def continue_session(self) -> tuple[int, int]:
+        """Reanuda una sesión expirada conservando las pistas ya consultadas."""
+        with self._state_lock:
+            self._ensure_started()
+            session_id, sources = self._session_manager.continue_session()
+            self._auto_stop_session_id = None
+            self._queue_generation += 1
+            self._pending_sources.clear()
+            playback = self._playback
+            if playback is None:
+                self._session_manager.cancel()
+                raise RuntimeError("El reproductor de música no está disponible.")
+            playback.continue_session(session_id)
+            for query in sources:
+                self._enqueue_session_search_locked(session_id, query)
+        return session_id, len(sources)
+
+    def session_status(self) -> tuple[str, int | None]:
+        status, session_id, _ = self._session_manager.status()
+        return status, session_id
+
+    def cancel_session(self) -> bool:
+        with self._state_lock:
+            session_id = self._session_manager.cancel()
+            if session_id is None:
+                return False
+            self._auto_stop_session_id = None
+            self._queue_generation += 1
+            self._pending_sources.clear()
+            playback = self._playback
+            if playback is not None:
+                playback.end_session(session_id)
+        return True
 
     def media_control(self, action: str) -> None:
         """Despacha pausa, reanudación o detención."""
@@ -267,37 +1704,304 @@ class ThaniaMusicController:
             "stop": self.stop_playback,
         }
         try:
-            control = controls[action.casefold()]
+            controls[action.casefold()]()
         except (AttributeError, KeyError) as error:
             raise ValueError(f"Control de música no soportado: {action}") from error
-        control()
+
+    def pause(self) -> None:
+        self._send_control("pause")
+
+    def resume(self) -> None:
+        with self._state_lock:
+            self._ensure_started()
+            saved_session = self._saved_playback_session
+            playback = self._playback
+        if saved_session is not None and playback is not None:
+            if not playback.snapshot()["active"]:
+                self._restore_saved_playback_session(saved_session, playback)
+                return
+        self._send_control("resume")
+
+    def set_volume(self, level: int) -> None:
+        """Establece el volumen del reproductor entre 0 y 100."""
+        if not isinstance(level, int) or isinstance(level, bool):
+            raise TypeError("El volumen debe ser un entero.")
+        if not 0 <= level <= 100:
+            raise ValueError("El volumen debe estar entre 0 y 100.")
+        self._send_control("volume", level)
 
     def handle(
         self,
         request: ModuleRequest,
         emit: EventHandler | None,
     ) -> ModuleResponse:
-        """Implementa el contrato del Core para reproducción de música."""
+        """Implementa el contrato del Core para acciones de música."""
         _ = emit
-        if request.action == "play_youtube":
-            query = request.payload.get("query")
-            if not isinstance(query, str) or not query.strip():
-                raise ValueError(
-                    "La solicitud de YouTube requiere una canción o artista."
-                )
-            self.play_youtube(query)
-            return ModuleResponse({"text": "Buscando música en YouTube…"})
-        if request.action in ("enqueue_youtube", "queue_youtube"):
+        if request.action in ("play", "enqueue", "queue", "play_next"):
             source = request.payload.get("source", request.payload.get("query"))
             if not isinstance(source, str) or not source.strip():
-                raise ValueError("La cola requiere una canción o un enlace de YouTube.")
+                raise ValueError("La solicitud requiere una canción o un enlace.")
             use_preferences = request.payload.get("use_preferences")
             if use_preferences is not None and not isinstance(
                 use_preferences, bool
             ):
                 raise ValueError("use_preferences debe ser booleano.")
-            self.enqueue_youtube(source, use_preferences=use_preferences)
-            return ModuleResponse({"text": f"Encolando «{source.strip()}»."})
+            artist = request.payload.get("artist", False)
+            if not isinstance(artist, bool):
+                raise ValueError("artist debe ser booleano.")
+            play_next = request.action == "play_next" or request.payload.get(
+                "play_next",
+                False,
+            )
+            if not isinstance(play_next, bool):
+                raise ValueError("play_next debe ser booleano.")
+            allow_longform = request.payload.get("allow_longform", False)
+            if not isinstance(allow_longform, bool):
+                raise ValueError("allow_longform debe ser booleano.")
+            self.enqueue(
+                source,
+                use_preferences=use_preferences,
+                artist=artist,
+                play_next=play_next,
+                allow_longform=allow_longform,
+            )
+            return ModuleResponse({"text": f"Buscando «{source.strip()}»."})
+        if request.action == "play_personalized":
+            source = self.play_personalized()
+            if not source:
+                return ModuleResponse(
+                    {"text": "Seguimos donde la dejamos."}
+                )
+            text = "Preparando una mezcla personalizada para ti."
+            settings = self._behavior_settings
+            if (
+                settings.ask_new_user_preferences
+                and self._last_mix_is_new_profile
+            ):
+                text = (
+                    f"Te propongo música popular de {settings.region}. "
+                    "¿Qué géneros o artistas te gustan?"
+                )
+            return ModuleResponse(
+                {"text": text}
+            )
+        if request.action == "music_settings_get":
+            return ModuleResponse(
+                {"settings": self.music_behavior_settings().to_dict()}
+            )
+        if request.action == "music_settings_set":
+            settings = request.payload.get("settings")
+            if not isinstance(settings, Mapping):
+                raise ValueError("Las opciones musicales deben ser un objeto.")
+            updated = self.update_music_behavior_settings(settings)
+            return ModuleResponse(
+                {
+                    "settings": updated.to_dict(),
+                    "text": "Guardé la configuración del módulo musical.",
+                }
+            )
+        if request.action == "music_feedback_reply":
+            response = request.payload.get("response")
+            return self._respond_to_feedback(response)
+        if request.action == "unsupported_request":
+            return ModuleResponse(
+                {
+                    "text": (
+                        "El reproductor controla música en este equipo. "
+                        "Todavía no admite alarmas, horarios, temporizadores "
+                        "ni selección de otros dispositivos."
+                    )
+                }
+            )
+        if request.action == "session_start":
+            source = request.payload.get("source")
+            duration = request.payload.get("duration_minutes")
+            if source is not None and not isinstance(source, str):
+                raise ValueError("La búsqueda de la sesión debe ser texto.")
+            if duration is not None and not isinstance(duration, int):
+                raise ValueError("La duración debe ser un entero en minutos.")
+            auto_stop = request.payload.get("auto_stop", False)
+            if not isinstance(auto_stop, bool):
+                raise TypeError("auto_stop debe ser booleano.")
+            started = self.start_session(
+                source,
+                duration_minutes=duration,
+                auto_stop=auto_stop,
+            )
+            if started is None:
+                return ModuleResponse(
+                    {
+                        "text": (
+                            "Aún no tengo recomendaciones para iniciar una sesión. "
+                            "Guarda un artista o género como preferencia, añade "
+                            "favoritos o escucha algunas pistas."
+                        )
+                    }
+                )
+            _, count = started
+            duration = (
+                duration
+                if duration is not None
+                else self._behavior_settings.session_duration_minutes
+            )
+            message = (
+                f"Programé la música para {duration} minutos; se pausará al terminar."
+                if auto_stop
+                else f"Sesión musical iniciada por hasta {duration} minutos."
+            )
+            return ModuleResponse(
+                {
+                    "text": f"{message} ({count} búsqueda(s))."
+                }
+            )
+        if request.action == "session_continue":
+            status, _ = self.session_status()
+            if status == "active":
+                return ModuleResponse({"text": "La sesión musical ya está activa."})
+            if status != "awaiting_confirmation":
+                return ModuleResponse(
+                    {"text": "No hay una sesión esperando para continuar."}
+                )
+            _, count = self.continue_session()
+            duration = self._behavior_settings.session_duration_minutes
+            return ModuleResponse(
+                {
+                    "text": (
+                        f"Sesión musical reanudada por hasta {duration} minutos "
+                        f"({count} búsqueda(s))."
+                    )
+                }
+            )
+        if request.action == "session_stop":
+            stopped = self.cancel_session()
+            return ModuleResponse(
+                {
+                    "text": (
+                        "Sesión musical detenida."
+                        if stopped
+                        else "No hay una sesión musical activa."
+                    )
+                }
+            )
+        if request.action == "session_status":
+            status, _ = self.session_status()
+            duration = self._behavior_settings.session_duration_minutes
+            messages = {
+                "idle": "No hay una sesión musical activa.",
+                "active": "La sesión musical está activa.",
+                "awaiting_confirmation": (
+                    f"La sesión llegó a su límite de {duration} minutos. "
+                    "Escribe /music session continue para seguir."
+                ),
+            }
+            return ModuleResponse({"text": messages[status]})
+        if request.action == "playlist_create":
+            name = request.payload.get("name")
+            if not isinstance(name, str):
+                raise ValueError("El nombre de la playlist debe ser texto.")
+            library = self._require_music_library()
+            library.create_playlist(name)
+            return ModuleResponse(
+                {"text": f"Playlist local «{name.strip()}» creada."}
+            )
+        if request.action == "playlist_import":
+            source = request.payload.get("source")
+            if not isinstance(source, str):
+                raise ValueError("El enlace de la playlist debe ser texto.")
+            save_as_favorites = request.payload.get(
+                "save_as_favorites",
+                False,
+            )
+            profile_name = request.payload.get("profile_name")
+            if not isinstance(save_as_favorites, bool):
+                raise TypeError("save_as_favorites debe ser booleano.")
+            if profile_name is not None and not isinstance(profile_name, str):
+                raise TypeError("El nombre del perfil debe ser texto.")
+            profile_label = (
+                f"«{profile_name.strip()}»"
+                if profile_name is not None
+                else "activo"
+            )
+            self.import_youtube_playlist(
+                source,
+                save_as_favorites=save_as_favorites,
+                profile_name=profile_name,
+            )
+            return ModuleResponse(
+                {
+                    "text": (
+                        (
+                            "Estoy guardando las canciones de la playlist "
+                            f"como gustos del perfil {profile_label}."
+                            if save_as_favorites
+                            else "Importación iniciada en segundo plano."
+                        )
+                        + " No se reproducirá ninguna canción."
+                    )
+                }
+            )
+        if request.action == "playlist_list":
+            playlists = self._require_music_library().list_playlists()
+            if not playlists:
+                return ModuleResponse(
+                    {"text": "Todavía no tienes playlists locales."}
+                )
+            lines = [
+                f"- {name} ({count} canciones)"
+                for name, count in playlists
+            ]
+            return ModuleResponse(
+                {"text": "Tus playlists locales:\n" + "\n".join(lines)}
+            )
+        if request.action == "playlist_add":
+            name = request.payload.get("name")
+            query = request.payload.get("query")
+            if not isinstance(name, str) or not isinstance(query, str):
+                raise ValueError(
+                    "La playlist y la búsqueda deben ser texto."
+                )
+            self._require_music_library().add_entry(name, query)
+            return ModuleResponse(
+                {
+                    "text": (
+                        f"Guardé «{query.strip()}» en la playlist local "
+                        f"«{name.strip()}». Se verificará al reproducirla."
+                    )
+                }
+            )
+        if request.action == "playlist_remove":
+            name = request.payload.get("name")
+            query = request.payload.get("query")
+            if not isinstance(name, str) or not isinstance(query, str):
+                raise ValueError(
+                    "La playlist y la canción deben ser texto."
+                )
+            title = self._require_music_library().remove_entry(name, query)
+            return ModuleResponse(
+                {
+                    "text": (
+                        f"Quité «{title}» de la playlist local "
+                        f"«{name.strip()}»."
+                    )
+                }
+            )
+        if request.action == "playlist_play":
+            name = request.payload.get("name")
+            shuffle = request.payload.get("shuffle", False)
+            if not isinstance(name, str) or not isinstance(shuffle, bool):
+                raise ValueError(
+                    "La playlist debe ser texto y shuffle debe ser booleano."
+                )
+            count = self.play_playlist(name, shuffle=shuffle)
+            return ModuleResponse(
+                {
+                    "text": (
+                        f"Buscando {count} canciones de la playlist local "
+                        f"«{name.strip()}»"
+                        + (" en orden aleatorio." if shuffle else ".")
+                    )
+                }
+            )
         if request.action == "queue_list":
             pending = self.queue_snapshot()
             if not pending:
@@ -307,391 +2011,1446 @@ class ThaniaMusicController:
                 for index, title in enumerate(pending, start=1)
             )
             return ModuleResponse({"text": f"Próximas canciones:\n{items}"})
-        if request.action == "skip":
-            has_next = self.skip_playback()
+        if request.action == "queue_move":
+            source_index = request.payload.get("source_index")
+            target_index = request.payload.get("target_index")
+            if (
+                not isinstance(source_index, int)
+                or isinstance(source_index, bool)
+                or not isinstance(target_index, int)
+                or isinstance(target_index, bool)
+            ):
+                raise ValueError("Las posiciones de la cola deben ser enteras.")
+            self.reorder_queue(source_index, target_index)
+            return ModuleResponse({"text": "Actualicé el orden de la cola."})
+        if request.action == "queue_remove":
+            index = request.payload.get("index")
+            if not isinstance(index, int) or isinstance(index, bool):
+                raise ValueError("La posición de la cola debe ser entera.")
+            self.remove_queue_item(index)
+            return ModuleResponse({"text": "Quité la canción de la cola."})
+        if request.action == "queue_move_title":
+            title = request.payload.get("title")
+            if not isinstance(title, str):
+                raise ValueError("El título de la canción debe ser texto.")
+            self.move_queue_track_to_front(title)
+            return ModuleResponse(
+                {"text": "Puse la canción al principio de la cola."}
+            )
+        if request.action == "queue_remove_title":
+            title = request.payload.get("title")
+            if not isinstance(title, str):
+                raise ValueError("El título de la canción debe ser texto.")
+            self.remove_queue_track(title)
+            return ModuleResponse({"text": "Quité la canción de la cola."})
+        if request.action == "queue_clear":
+            confirmed = request.payload.get("confirmed", False)
+            return self.request_queue_clear(confirmed)
+        if request.action == "queue_clear_confirm":
+            confirmed = request.payload.get("confirmed")
+            return self.respond_to_queue_clear(confirmed)
+        if request.action == "taste_adjust":
+            return self.apply_taste_adjustment(request.payload)
+        if request.action == "taste_confirmation":
+            return self.respond_to_taste_confirmation(
+                request.payload.get("response")
+            )
+        if request.action == "track_feedback":
+            title = request.payload.get("title")
+            artist = request.payload.get("artist", "")
+            genre = request.payload.get("genre", "")
+            feedback = request.payload.get("response")
+            if not isinstance(title, str):
+                raise ValueError("El título de la canción debe ser texto.")
+            if not isinstance(artist, str) or not isinstance(genre, str):
+                raise ValueError("El artista y el género deben ser texto.")
+            if not isinstance(feedback, str):
+                raise ValueError("Los datos del feedback deben ser texto.")
+            self.record_feedback_for_track(title, artist, genre, feedback)
+            message = (
+                "Anoté que te gusta esta canción."
+                if feedback == "like"
+                else "Anoté que no te gusta esta canción."
+            )
+            return ModuleResponse({"text": message})
+        if request.action == "player_state":
+            return ModuleResponse(self.player_state())
+        if request.action == "profile_list":
+            profiles = self._require_music_library().list_profiles()
+            active = self._require_music_library().active_profile()
+            lines = [
+                f"- {profile.name}{' (activo)' if profile.id == active.id else ''}"
+                for profile in profiles
+            ]
+            return ModuleResponse({"text": "Perfiles musicales:\n" + "\n".join(lines)})
+        if request.action == "profile_favorites":
+            name = request.payload.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("Indica el nombre del perfil musical.")
+            library = self._require_music_library()
+            profile = _find_music_profile(library.list_profiles(), name)
+            if profile is None:
+                raise LookupError(f"No existe el perfil «{name.strip()}».")
+            favorites = library.list_favorites(profile_id=profile.id)
+            if not favorites:
+                return ModuleResponse(
+                    {
+                        "text": (
+                            f"El perfil «{profile.name}» no tiene canciones "
+                            "guardadas."
+                        )
+                    }
+                )
+            lines = [
+                f"- {item.title}" + (f" — {item.artist}" if item.artist else "")
+                for item in favorites
+            ]
             return ModuleResponse(
                 {
                     "text": (
-                        "Saltando a la siguiente canción."
-                        if has_next
-                        else "La cola está vacía; no hay una siguiente canción."
+                        f"Canciones guardadas en el perfil «{profile.name}»:\n"
+                        + "\n".join(lines)
                     )
                 }
             )
-        if request.action == "search_youtube":
-            query = request.payload.get("query")
-            if not isinstance(query, str) or not query.strip():
-                raise ValueError(
-                    "La búsqueda de YouTube requiere una canción o artista."
+        if request.action == "profile_create":
+            name = request.payload.get("name")
+            if not isinstance(name, str):
+                raise ValueError("El nombre del perfil debe ser texto.")
+            profile = self._require_music_library().create_profile(name)
+            return ModuleResponse(
+                {
+                    "text": (
+                        f"Perfil «{profile.name}» creado. "
+                        f"Para usarlo, escribe /music profile use {profile.name}."
+                    )
+                }
+            )
+        if request.action == "profile_current":
+            profile = self._require_music_library().active_profile()
+            return ModuleResponse({"text": f"Perfil musical activo: {profile.name}."})
+        if request.action == "profile_use":
+            name = request.payload.get("name")
+            if not isinstance(name, str):
+                raise ValueError("El nombre del perfil debe ser texto.")
+            library = self._require_music_library()
+            with self._state_lock:
+                target_profile = _find_music_profile(
+                    library.list_profiles(),
+                    name,
                 )
-            self.open_youtube_search(query)
-            return ModuleResponse({"text": "Abriendo resultados de YouTube…"})
+                if target_profile is None:
+                    raise LookupError(f"No existe el perfil «{name.strip()}».")
+                if (
+                    self._pending_sources
+                    or self._search_active
+                    or self._playlist_import_jobs
+                    or self._session_manager.has_session()
+                ):
+                    raise ValueError(
+                        "Detén la reproducción y cualquier sesión; espera a que "
+                        "se vacíe la cola "
+                        "antes de cambiar de perfil."
+                    )
+                playback = self._playback
+                if playback is not None and playback.is_busy:
+                    raise ValueError(
+                        "Detén la reproducción y espera a que se vacíe la cola "
+                        "antes de cambiar de perfil."
+                    )
+                if playback is not None:
+                    playback.reset_navigation()
+                profile = library.select_profile(target_profile.name)
+                self._profile_generation += 1
+            return ModuleResponse(
+                {"text": f"Perfil musical cambiado a «{profile.name}»."}
+            )
+        if request.action == "preferences_list":
+            self._import_legacy_preferences()
+            preferences = self._require_music_library().list_preferences()
+            if not preferences:
+                return ModuleResponse(
+                    {"text": "Aún no hay preferencias musicales guardadas."}
+                )
+            category_names = {
+                "artist": "artista",
+                "genre": "género",
+                "style": "estilo",
+            }
+            lines = [
+                f"- {category_names[item.category]}: {item.value}"
+                for item in preferences
+            ]
+            return ModuleResponse(
+                {"text": "Preferencias musicales guardadas:\n" + "\n".join(lines)}
+            )
+        if request.action == "preference_set":
+            category = request.payload.get("category", "style")
+            value = request.payload.get("value")
+            if not isinstance(category, str) or not isinstance(value, str):
+                raise ValueError("La categoría y preferencia deben ser texto.")
+            self._import_legacy_preferences()
+            added = self._require_music_library().set_preference(category, value)
+            text = (
+                "Preferencia musical guardada."
+                if added
+                else "Esa preferencia ya estaba guardada."
+            )
+            return ModuleResponse({"text": text})
+        if request.action == "preference_remove":
+            category = request.payload.get("category")
+            value = request.payload.get("value")
+            if not isinstance(category, str) or not isinstance(value, str):
+                raise ValueError("La categoría y preferencia deben ser texto.")
+            removed = self._require_music_library().remove_preference(category, value)
+            return ModuleResponse(
+                {
+                    "text": (
+                        "Preferencia eliminada."
+                        if removed
+                        else "No encontré esa preferencia."
+                    )
+                }
+            )
+        if request.action == "favorite_toggle":
+            state = self.player_state()
+            track_key = state.get("track_key")
+            title = state.get("title")
+            if not state.get("active") or not isinstance(track_key, str) or not track_key:
+                raise ValueError("No hay una canción activa para marcar como favorita.")
+            if not isinstance(title, str) or not title:
+                raise RuntimeError("El reproductor no devolvió el título actual.")
+            is_favorite = self._require_music_library().toggle_favorite(
+                track_key=track_key,
+                title=title,
+                artist=str(state.get("artist", "")),
+                genre=str(state.get("genre", "")),
+                source=title,
+            )
+            return ModuleResponse(
+                {
+                    "text": (
+                        f"«{title}» añadida a favoritos."
+                        if is_favorite
+                        else f"«{title}» quitada de favoritos."
+                    )
+                }
+            )
+        if request.action == "favorite_list":
+            favorites = self._require_music_library().list_favorites()
+            if not favorites:
+                return ModuleResponse({"text": "Todavía no tienes canciones favoritas."})
+            lines = [
+                f"- {item.title}" + (f" — {item.artist}" if item.artist else "")
+                for item in favorites
+            ]
+            return ModuleResponse({"text": "Tus canciones favoritas:\n" + "\n".join(lines)})
+        if request.action == "favorite_remove":
+            query = request.payload.get("query")
+            if not isinstance(query, str):
+                raise ValueError("El título de la canción debe ser texto.")
+            title = self._require_music_library().remove_favorite(query)
+            return ModuleResponse({"text": f"«{title}» quitada de favoritos."})
+        if request.action == "history_list":
+            limit = request.payload.get("limit", 20)
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise ValueError("El límite del historial debe ser un entero.")
+            history = self._require_music_library().list_history(limit)
+            if not history:
+                return ModuleResponse({"text": "El historial musical está vacío."})
+            return ModuleResponse(
+                {"text": _format_history(history)}
+            )
+        if request.action == "recommendations_list":
+            self._import_legacy_preferences()
+            library = self._require_music_library()
+            recommendations = build_recommendations(
+                library.list_preferences(),
+                library.list_favorites(),
+                library.list_history(
+                    self._behavior_settings.history_context_limit
+                ),
+                limit=self._behavior_settings.mix_length,
+                feedback=library.list_feedback(100),
+            )
+            if not recommendations:
+                return ModuleResponse(
+                    {
+                        "text": (
+                            "Aún no tengo suficientes señales para recomendarte "
+                            "música. Guarda un artista o género con `/music prefer`, "
+                            "marca una canción como favorita o escucha algunas pistas."
+                        )
+                    }
+                )
+            lines = [
+                f"{index}. {item.label} — {item.reason}\n   Escribe: {item.command}"
+                for index, item in enumerate(recommendations, start=1)
+            ]
+            return ModuleResponse(
+                {
+                    "text": (
+                        "Sugerencias basadas en tus preferencias, favoritos e "
+                        "historial:\n"
+                        + "\n".join(lines)
+                    )
+                }
+            )
+        if request.action == "skip":
+            has_next = self.skip_playback()
+            text = (
+                "Saltando a la siguiente canción."
+                if has_next
+                else "Canción saltada; la cola está vacía."
+            )
+            return ModuleResponse({"text": text})
+        if request.action == "previous":
+            self.previous_playback()
+            return ModuleResponse({"text": "Volviendo a la canción anterior."})
+        if request.action == "replay":
+            self.replay_last()
+            return ModuleResponse({"text": "Repitiendo la última canción."})
+        if request.action in ("repeat", "repeat_mode"):
+            if self._session_manager.has_session():
+                return ModuleResponse(
+                    {
+                        "text": (
+                            "La repetición está desactivada durante una sesión "
+                            "musical."
+                        )
+                    }
+                )
+        if request.action == "repeat":
+            enabled = request.payload.get("enabled")
+            if not isinstance(enabled, bool):
+                raise ValueError("El estado de repetición debe ser booleano.")
+            self.set_repeat_current(enabled)
+            text = (
+                "Repetición de la canción activada."
+                if enabled
+                else "Repetición de la canción desactivada."
+            )
+            return ModuleResponse({"text": text})
+        if request.action == "repeat_mode":
+            mode = request.payload.get("mode")
+            if not isinstance(mode, str):
+                raise ValueError("El modo de repetición debe ser texto.")
+            self.set_repeat_mode(mode)
+            descriptions = {
+                "off": "desactivada",
+                "track": "de la canción activada",
+                "playlist": "de la playlist activada",
+            }
+            return ModuleResponse(
+                {"text": f"Repetición {descriptions[mode]}."}
+            )
+        if request.action == "shuffle":
+            enabled = request.payload.get("enabled")
+            if not isinstance(enabled, bool):
+                raise ValueError("El estado aleatorio debe ser booleano.")
+            self.set_shuffle(enabled)
+            text = (
+                "Reproducción aleatoria activada."
+                if enabled
+                else "Reproducción aleatoria desactivada."
+            )
+            return ModuleResponse({"text": text})
+        if request.action == "seek":
+            position = request.payload.get("position")
+            self.seek(position)
+            return ModuleResponse(
+                {"text": "Posición de reproducción actualizada."}
+            )
         if request.action == "pause":
             self.pause()
-            return ModuleResponse({"text": "Música en pausa."})
+            return ModuleResponse({"text": "Pausando la música."})
         if request.action == "resume":
             self.resume()
             return ModuleResponse({"text": "Reanudando la música."})
         if request.action == "stop":
             self.stop_playback()
-            return ModuleResponse({"text": "Música detenida."})
+            return ModuleResponse(
+                {"text": "Música detenida; conservé la canción y la cola."}
+            )
         if request.action == "volume":
             level = request.payload.get("level")
             if not isinstance(level, int) or isinstance(level, bool):
-                raise ValueError("El volumen debe ser un entero")
+                raise ValueError("El volumen debe ser un entero.")
             self.set_volume(level)
             return ModuleResponse({"text": f"Volumen ajustado a {level} %."})
-        if request.action == "duck":
-            enabled = request.payload.get("enabled")
-            if not isinstance(enabled, bool):
-                raise ValueError("El estado de atenuación debe ser booleano")
-            self.duck_audio(enabled)
-            return ModuleResponse({"ducked": enabled})
         raise ValueError(f"Acción de música no soportada: {request.action}")
 
     def stop(self) -> None:
-        """Cierra los reproductores y libera los recursos del módulo."""
+        """Cierra los trabajadores y libera el reproductor de audio."""
         with self._state_lock:
             if self._closed:
                 return
+            self._session_manager.cancel()
             self._closed = True
             self._started = False
-            self._generation += 1
-        with self._playback_lock:
-            youtube_player = self._youtube_player
-            self._youtube_player = None
             self._queue_generation += 1
-            self._queue_sources.clear()
-            self._queue_tracks.clear()
-            if youtube_player is not None:
-                youtube_player.close()
-            with self._state_lock:
-                self._current_youtube_query = None
-                self._current_video_id = None
-                self._duck_applied = False
-        log_process("music", "Controlador de música cerrado", status="OK")
-
-    def _play_youtube_worker(
-        self,
-        query: str,
-        generation: int,
-        queue_generation: int | None = None,
-    ) -> None:
-        try:
-            if queue_generation is None:
-                with self._state_lock:
-                    queue_generation = self._queue_generation
-            with self._playback_lock:
-                if not self._is_current_request(generation):
-                    return
-                with self._state_lock:
-                    self._current_youtube_query = None
-                    self._current_video_id = None
-                    self._duck_applied = False
-                player = self._get_or_create_youtube_player()
-                queued_tracks: list[YouTubeQueueTrack] = []
-                if _looks_like_youtube_url(query):
-                    queued_tracks = player.resolve_queue_input(query)
-                    if not queued_tracks:
-                        raise RuntimeError(
-                            "No encontré contenido reproducible en el enlace."
-                        )
-                    title = player.play_track(queued_tracks[0])
-                else:
-                    title = player.play(query)
-                with self._state_lock:
-                    if (
-                        self._closed
-                        or generation != self._generation
-                        or queue_generation != self._queue_generation
-                    ):
-                        player.stop()
-                        return
-                    self._current_youtube_query = query
-                    self._current_video_id = player.current_video_id
-                    self._queue_tracks.extend(
-                        (track, queue_generation)
-                        for track in queued_tracks[1:]
-                    )
-                self._apply_duck_state(force=True)
-            log_process(
-                "music",
-                f"Resultado de YouTube cargado en el reproductor: {title}",
-                status="RUN",
-            )
-            if self._is_current_request(generation):
-                self._notify(
-                    f"Encontré «{title}» en YouTube; el reproductor se está abriendo."
-                )
-        except Exception as error:
-            with self._playback_lock:
-                with self._state_lock:
-                    is_current = (
-                        not self._closed and generation == self._generation
-                    )
-                    if is_current:
-                        self._current_youtube_query = None
-                        self._current_video_id = None
-                        self._duck_applied = False
-                if (
-                    is_current
-                    and self._youtube_player is not None
-                    and self._current_youtube_query is None
-                ):
-                    try:
-                        self._youtube_player.stop()
-                    except RuntimeError:
-                        pass
-            if is_current:
-                log_process(
-                    "music",
-                    f"No se pudo reproducir desde YouTube: "
-                    f"{type(error).__name__}: {error}",
-                    status="ERROR",
-                )
-                self._notify(f"No pude reproducir desde YouTube: {error}")
-
-    def _queue_worker(self) -> None:
-        while True:
-            with self._state_lock:
-                if self._closed or not self._started:
-                    self._queue_worker_running = False
-                    return
-                if self._queue_sources:
-                    source, generation, use_preferences = (
-                        self._queue_sources.popleft()
-                    )
-                    operation = "resolve"
-                elif self._current_youtube_query is not None:
-                    self._queue_worker_running = False
-                    return
-                elif self._queue_tracks:
-                    track, generation = self._queue_tracks.popleft()
-                    operation = "play"
-                else:
-                    self._queue_worker_running = False
-                    return
-                if generation != self._queue_generation:
-                    continue
-
-            if operation == "resolve":
+            pending_searches = [
+                source for _, source in self._pending_sources
+            ]
+            self._pending_sources.clear()
+            self._session_search_jobs.clear()
+            self._playlist_import_jobs.clear()
+            pending_feedback = self._feedback_pending
+            self._feedback_pending = None
+            if pending_feedback is not None:
+                pending_feedback[2].cancel()
+            pending_queue_clear = self._queue_clear_confirmation
+            self._queue_clear_confirmation = None
+            if pending_queue_clear is not None:
+                pending_queue_clear.cancel()
+            self._clear_taste_confirmation_locked()
+            playback = self._playback
+            self._playback = None
+            search_thread = self._search_thread
+            self._search_thread = None
+            self._search_jobs.put(None)
+        if search_thread is not None:
+            search_thread.join(timeout=5)
+        if self._music_library is not None:
+            if self._behavior_settings.resume_session:
                 try:
-                    player = self._get_or_create_youtube_player()
-                    search_source = source
-                    should_apply_preferences = (
-                        _is_broad_music_query(source)
-                        if use_preferences is None
-                        else use_preferences
-                    )
-                    should_apply_preferences = (
-                        should_apply_preferences
-                        and not source.startswith(
-                            (
-                                "https://",
-                                "http://",
-                                "www.",
-                                "youtube.com/",
-                                "m.youtube.com/",
-                                "music.youtube.com/",
-                                "youtu.be/",
-                            )
+                    state = playback.snapshot() if playback is not None else {}
+                    current_track = state.get("current_track")
+                    queued_tracks = state.get("queued_tracks", [])
+                    history_tracks = state.get("history_tracks", [])
+                    if (
+                        current_track is not None
+                        or queued_tracks
+                        or pending_searches
+                    ):
+                        self._music_library.save_playback_session(
+                            {
+                                "saved_at": datetime.now(
+                                    timezone.utc
+                                ).isoformat(),
+                                "current_track": current_track,
+                                "position_seconds": state.get("elapsed", 0.0),
+                                "queued_tracks": queued_tracks,
+                                "history_tracks": history_tracks,
+                                "pending_searches": pending_searches,
+                                "repeat_mode": state.get("repeat_mode", "off"),
+                                "shuffle": state.get("shuffle", False),
+                                "volume": state.get("volume", 70),
+                            }
                         )
-                    )
-                    if should_apply_preferences:
-                        with self._state_lock:
-                            preferences_provider = (
-                                self._music_preferences_provider
-                            )
-                        if preferences_provider is not None:
-                            preferences = preferences_provider()
-                            if preferences:
-                                search_source = (
-                                    f"{source} {' '.join(preferences[:3])}"
-                                )
-                    tracks = player.resolve_queue_input(search_source)
+                    else:
+                        self._music_library.clear_playback_session()
                 except Exception as error:
                     log_process(
                         "music",
-                        "No se pudo resolver una solicitud de la cola: "
-                        f"{type(error).__name__}: {error}",
+                        f"No se pudo guardar la sesión de reproducción: {error}",
                         status="ERROR",
                     )
-                    self._notify(f"No pude agregar música a la cola: {error}")
-                    continue
-                with self._state_lock:
-                    if (
-                        self._closed
-                        or generation != self._queue_generation
-                    ):
-                        continue
-                    self._queue_tracks.extend(
-                        (track, generation) for track in tracks
+                    self._notify(
+                        "No pude guardar la sesión musical antes de cerrar: "
+                        f"{error}"
                     )
-                self._notify(
-                    f"Añadí {len(tracks)} elemento(s) a la cola de música."
+            else:
+                self._music_library.clear_playback_session()
+        if playback is not None:
+            playback.close()
+        if self._music_library is not None:
+            if pending_feedback is not None:
+                track, context, _ = pending_feedback
+                self._music_library.record_feedback(
+                    track_key=music_track_key(
+                        track.source_id,
+                        track.title,
+                        track.artist,
+                    ),
+                    title=track.title,
+                    artist=track.artist,
+                    genre=track.genre,
+                    response="no_response",
+                    context=context,
                 )
-                continue
+            self._music_library.close()
+        log_process("music", "Reproductor de escritorio cerrado", status="OK")
 
-            try:
-                with self._playback_lock:
-                    with self._state_lock:
-                        if (
-                            self._closed
-                            or generation != self._queue_generation
-                        ):
-                            continue
-                    player = self._get_or_create_youtube_player()
-                    title = player.play_track(track)
-                    with self._state_lock:
-                        if (
-                            self._closed
-                            or generation != self._queue_generation
-                        ):
-                            player.stop()
-                            continue
-                        self._current_youtube_query = (
-                            track.query or track.title or title
-                        )
-                        self._current_video_id = player.current_video_id
-                        self._duck_applied = False
-                    self._apply_duck_state(force=True)
-                self._notify(f"Reproduciendo «{title}».")
-            except Exception as error:
-                with self._state_lock:
-                    player = self._youtube_player
-                    if (
-                        not self._closed
-                        and generation == self._queue_generation
-                    ):
-                        self._current_youtube_query = None
-                        self._current_video_id = None
-                        self._duck_applied = False
-                if player is not None and player.is_active:
-                    try:
-                        player.stop()
-                    except RuntimeError:
-                        pass
-                log_process(
-                    "music",
-                    "No se pudo reproducir un elemento de la cola: "
-                    f"{type(error).__name__}: {error}",
-                    status="ERROR",
-                )
-                self._notify(f"No pude reproducir la canción en cola: {error}")
-
-    def _open_youtube_search_worker(self, query: str) -> None:
-        try:
-            with self._playback_lock:
-                with self._state_lock:
-                    if self._closed or not self._started:
-                        return
-                player = self._get_or_create_youtube_player()
-                player.open_search(query)
-            log_process(
-                "music",
-                f"Resultados de YouTube abiertos para: {query}",
-                status="OK",
-            )
-            self._notify(f"Mostrando resultados de YouTube para «{query}».")
-        except Exception as error:
-            with self._state_lock:
-                is_active = not self._closed
-            if is_active:
-                log_process(
-                    "music",
-                    f"No se pudieron abrir los resultados de YouTube: "
-                    f"{type(error).__name__}: {error}",
-                    status="ERROR",
-                )
-                self._notify(f"No pude buscar en YouTube: {error}")
-
-    def _get_or_create_youtube_player(self) -> YouTubePlayer:
+    def _send_control(self, action: str, value: int | None = None) -> None:
         with self._state_lock:
-            if self._youtube_player is None:
-                from modules.music_module.youtube_player import YouTubePlayer
+            self._ensure_started()
+            playback = self._playback
+        if playback is None:
+            raise RuntimeError("El reproductor de música no está disponible.")
+        playback.send(action, value)
 
-                self._youtube_player = YouTubePlayer(
-                    on_status=self._notify,
-                    on_result_selected=self._on_youtube_result_selected,
-                    on_track_ended=self._on_track_ended,
-                    theme_colors=self._theme_colors,
-                )
-            return self._youtube_player
-
-    def _on_youtube_result_selected(self, query: str) -> None:
-        """Sincroniza con Core la canción elegida desde resultados web."""
-        with self._playback_lock:
-            with self._state_lock:
-                if self._closed:
-                    return
-                self._current_youtube_query = query
-                player = self._youtube_player
-                self._current_video_id = (
-                    player.current_video_id if player is not None else None
-                )
-                self._duck_applied = False
-            self._apply_duck_state(force=True)
-
-    def _on_track_ended(self, video_id: str) -> None:
-        with self._state_lock:
-            if self._closed or video_id != self._current_video_id:
+    def _search_worker(self) -> None:
+        while True:
+            job = self._search_jobs.get()
+            if job is None:
                 return
-            self._current_youtube_query = None
-            self._current_video_id = None
-            self._duck_applied = False
-            should_start = not self._queue_worker_running
-            if should_start:
-                self._queue_worker_running = True
-        if should_start:
-            threading.Thread(
-                target=self._queue_worker,
-                name="thania-youtube-queue",
-                daemon=True,
-            ).start()
-
-    def _apply_duck_state(self, *, force: bool = False) -> None:
-        with self._playback_lock:
+            (
+                request_id,
+                generation,
+                source,
+                use_preferences,
+                search_limit,
+            ) = job[:5]
+            play_next = bool(job[5]) if len(job) > 5 else False
+            avoid_negative = bool(job[6]) if len(job) > 6 else False
+            allow_longform = bool(job[7]) if len(job) > 7 else False
             with self._state_lock:
-                should_duck = self._activation_ducked
-                player = self._active_player_or_none()
-                if (
-                    player is None
-                    or self._current_youtube_query is None
-                    or (should_duck == self._duck_applied and not force)
-                ):
-                    return
-            player.duck_audio(should_duck)
+                import_job = self._playlist_import_jobs.get(request_id)
+            is_current = (
+                self._is_current_playlist_import(request_id, import_job)
+                if import_job is not None
+                else self._is_current_request(generation)
+            )
+            if not is_current:
+                self._remove_pending_source(request_id)
+                self._remove_session_search(request_id)
+                if import_job is not None:
+                    with self._state_lock:
+                        self._playlist_import_jobs.pop(request_id, None)
+                    self._notify("La importación de la playlist se canceló.")
+                continue
             with self._state_lock:
-                if self._activation_ducked == should_duck:
-                    self._duck_applied = should_duck
+                self._search_active += 1
+                session_id = self._session_search_jobs.get(request_id)
+            try:
+                search_query = self._with_preferences(
+                    source,
+                    use_preferences,
+                )
+                tracks = (
+                    iter_playlist_tracks(search_query)
+                    if import_job is not None
+                    else (
+                        iter_tracks(search_query)
+                        if search_limit == 1
+                        else iter_tracks(
+                            search_query,
+                            result_limit=search_limit,
+                        )
+                    )
+                )
+                tracks_added = 0
+                long_compilations_skipped = 0
+                if import_job is not None:
+                    tracks_to_import = []
+                    with closing(tracks):
+                        for track in tracks:
+                            if not self._is_current_playlist_import(
+                                request_id,
+                                import_job,
+                            ):
+                                break
+                            tracks_to_import.append(track)
+                    if not tracks_to_import:
+                        raise LookupError(
+                            "La playlist no contiene canciones importables."
+                        )
+                    save_as_favorites = import_job[2]
+                    entries = [
+                        (
+                            track.title,
+                            (
+                                f"https://www.youtube.com/watch?v={track.source_id}"
+                                if track.source_id
+                                else " ".join(
+                                    part
+                                    for part in (track.title, track.artist)
+                                    if part
+                                )
+                            ),
+                        )
+                        for track in tracks_to_import
+                    ]
+                    favorite_entries = [
+                        (
+                            music_track_key(
+                                track.source_id,
+                                track.title,
+                                track.artist,
+                            ),
+                            track.title,
+                            track.artist,
+                            track.genre,
+                            (
+                                f"https://www.youtube.com/watch?v={track.source_id}"
+                                if track.source_id
+                                else " ".join(
+                                    part
+                                    for part in (track.title, track.artist)
+                                    if part
+                                )
+                            ),
+                        )
+                        for track in tracks_to_import
+                    ]
+                    playlist_name = ""
+                    if not save_as_favorites:
+                        playlist_name = (
+                            tracks_to_import[0].playlist_title.strip()
+                        )
+                        if not playlist_name:
+                            raise LookupError(
+                                "No pude leer el título de la playlist de YouTube."
+                            )
+                    with self._state_lock:
+                        profile_generation, profile_id, save_as_favorites, _ = (
+                            import_job
+                        )
+                        library = self._require_music_library()
+                        if (
+                            not self._is_current_playlist_import(
+                                request_id,
+                                import_job,
+                            )
+                            or profile_generation != self._profile_generation
+                            or (
+                                not save_as_favorites
+                                and profile_id != library.active_profile().id
+                            )
+                        ):
+                            raise RuntimeError(
+                                "El perfil cambió o la importación se canceló."
+                            )
+                        if save_as_favorites:
+                            imported_count = library.add_favorites(
+                                favorite_entries,
+                                profile_id=profile_id,
+                            )
+                        else:
+                            imported_count = library.import_playlist(
+                                playlist_name,
+                                entries,
+                            )
+                    if save_as_favorites:
+                        log_message = (
+                            f"Favoritos musicales importados "
+                            f"({imported_count} canciones)"
+                        )
+                        response_message = (
+                            f"Guardé {imported_count} canciones de la playlist "
+                            f"como favoritas del perfil «{import_job[3]}»."
+                        )
+                    else:
+                        log_message = (
+                            f"Playlist local importada: {playlist_name} "
+                            f"({imported_count} canciones)"
+                        )
+                        response_message = (
+                            f"Playlist «{playlist_name}» guardada con "
+                            f"{imported_count} canciones."
+                        )
+                    log_process("music", log_message, status="OK")
+                    self._notify(response_message)
+                else:
+                    with closing(tracks):
+                        for track in tracks:
+                            with self._state_lock:
+                                is_current = (
+                                    not self._closed
+                                    and generation == self._queue_generation
+                                )
+                                playback = self._playback
+                            if (
+                                not is_current
+                                or playback is None
+                                or (
+                                    session_id is not None
+                                    and not self._session_manager.is_active(session_id)
+                                )
+                            ):
+                                break
+                            if not allow_longform and is_long_compilation(track):
+                                long_compilations_skipped += 1
+                                log_process(
+                                    "music",
+                                    f"Se omitió una recopilación extensa: "
+                                    f"{track.title}",
+                                    status="WARN",
+                                )
+                                continue
+                            track_key = music_track_key(
+                                track.source_id,
+                                track.title,
+                                track.artist,
+                            )
+                            if (
+                                self._music_library is not None
+                                and self._music_library.matching_music_block(
+                                    title=track.title,
+                                    artist=track.artist,
+                                    genre=track.genre,
+                                )
+                                is not None
+                            ):
+                                continue
+                            if avoid_negative and self._music_library is not None:
+                                settings = self._behavior_settings
+                                feedback_entries = (
+                                    self._music_library.list_feedback(100)
+                                )
+                                if (
+                                    settings.avoid_disliked_tracks
+                                    and (
+                                        track_key
+                                        in self._music_library.disliked_track_keys()
+                                        or any(
+                                            entry.response == "dislike"
+                                            and entry.title.casefold().strip()
+                                            == track.title.casefold().strip()
+                                            and entry.artist.casefold().strip()
+                                            == track.artist.casefold().strip()
+                                            for entry in feedback_entries
+                                        )
+                                    )
+                                ):
+                                    continue
+                                if (
+                                    settings.avoid_recent_tracks
+                                    and track_key
+                                    in self._music_library.recent_track_keys(
+                                        settings.history_context_limit
+                                    )
+                                ):
+                                    continue
+                                artist_key = track.artist.casefold().strip()
+                                if artist_key:
+                                    artist_dislikes = sum(
+                                        entry.response == "dislike"
+                                        and entry.artist.casefold().strip()
+                                        == artist_key
+                                        for entry in feedback_entries
+                                    )
+                                    if (
+                                        settings.avoid_disliked_tracks
+                                        and artist_dislikes >= 3
+                                    ):
+                                        continue
+                                    with self._state_lock:
+                                        recent_artists = list(
+                                            self._mix_artist_history
+                                        )
+                                        if (
+                                            recent_artists.count(artist_key)
+                                            >= settings.artist_repeat_limit
+                                            or (
+                                                settings.artist_cooldown
+                                                and artist_key
+                                                in recent_artists[
+                                                    -settings.artist_cooldown :
+                                                ]
+                                            )
+                                        ):
+                                            continue
+                                        self._mix_artist_history.append(
+                                            artist_key
+                                        )
+                            with self._state_lock:
+                                self._track_contexts[track_key] = source
+                            if (
+                                session_id is not None
+                                and not self._session_manager.reserve_track(
+                                    session_id,
+                                    track_key,
+                                )
+                            ):
+                                continue
+                            try:
+                                if session_id is None:
+                                    if play_next and tracks_added == 0:
+                                        playback.add_tracks(
+                                            [track],
+                                            play_next=True,
+                                        )
+                                    else:
+                                        playback.add_tracks([track])
+                                else:
+                                    playback.add_tracks(
+                                        [track],
+                                        session_id=session_id,
+                                    )
+                            except TimeoutError as error:
+                                if session_id is not None:
+                                    self._session_manager.release_track(
+                                        session_id,
+                                        track_key,
+                                    )
+                                log_process(
+                                    "music",
+                                    "El reproductor no aceptó el resultado de "
+                                    f"«{source}»: {error}",
+                                    status="ERROR",
+                                )
+                                self._notify(
+                                    f"No pude añadir la música al reproductor: "
+                                    f"{error}"
+                                )
+                                break
+                            if session_id is not None:
+                                self._session_manager.mark_seen(
+                                    session_id,
+                                    track_key,
+                                )
+                            tracks_added += 1
+            except Exception as error:
+                self._remove_pending_source(request_id)
+                should_report = (
+                    self._is_current_playlist_import(request_id, import_job)
+                    if import_job is not None
+                    else self._is_current_request(generation)
+                )
+                if should_report:
+                    log_process(
+                        "music",
+                        (
+                            f"No se pudo importar «{source}»: "
+                            if import_job is not None
+                            else f"No se pudo resolver «{source}»: "
+                        )
+                        + f"{type(error).__name__}: {error}",
+                        status="ERROR",
+                    )
+                    if import_job is not None:
+                        self._notify(
+                            "No pude importar la playlist: "
+                            f"{_format_playlist_import_error(error)}"
+                        )
+                    else:
+                        self._notify(f"No pude encontrar «{source}»: {error}")
+            else:
+                if tracks_added:
+                    log_process(
+                        "music",
+                        f"Canciones añadidas al reproductor: {tracks_added}",
+                        status="OK",
+                    )
+                elif long_compilations_skipped and not avoid_negative:
+                    self._notify(
+                        "Omití una recopilación larga. Si quieres escucharla, "
+                        "pídeme ese mix o álbum explícitamente."
+                    )
+                self._remove_pending_source(request_id)
+            finally:
+                with self._state_lock:
+                    self._search_active -= 1
+                self._remove_session_search(request_id)
+                with self._state_lock:
+                    self._playlist_import_jobs.pop(request_id, None)
 
-    def _require_active_player(self) -> YouTubePlayer:
+    def _enqueue_session_search_locked(
+        self,
+        session_id: int,
+        source: str,
+    ) -> None:
+        request_id = self._next_request_id
+        self._next_request_id += 1
+        self._pending_sources.append((request_id, source))
+        self._session_search_jobs[request_id] = session_id
+        self._search_jobs.put(
+            (
+                request_id,
+                self._queue_generation,
+                source,
+                False,
+                ARTIST_SEARCH_LIMIT,
+            )
+        )
+
+    def _remove_session_search(self, request_id: int) -> None:
         with self._state_lock:
-            player = self._active_player_or_none()
-            if player is None:
-                raise RuntimeError("No hay música en reproducción.")
-            return player
+            self._session_search_jobs.pop(request_id, None)
 
-    def _active_player_or_none(self) -> YouTubePlayer | None:
-        if self._current_youtube_query is not None:
-            return self._youtube_player
-        return None
+    def _cancel_active_session_locked(self) -> None:
+        session_id = self._session_manager.cancel()
+        if session_id is None:
+            return
+        self._auto_stop_session_id = None
+        self._queue_generation += 1
+        self._pending_sources.clear()
+        playback = self._playback
+        if playback is not None:
+            playback.end_session(session_id)
+
+    def _recommendation_sources(self) -> list[str]:
+        if self._music_library is None:
+            return []
+        self._import_legacy_preferences()
+        library = self._music_library
+        recommendations = build_recommendations(
+            library.list_preferences(),
+            library.list_favorites(),
+            library.list_history(
+                self._behavior_settings.history_context_limit
+            ),
+            limit=self._behavior_settings.mix_length,
+            feedback=library.list_feedback(100),
+        )
+        sources = []
+        for recommendation in recommendations:
+            command, separator, source = recommendation.command.partition(" ")
+            if separator and command in ("/artist", "/play") and source.strip():
+                sources.append(source.strip())
+        return sources
+
+    def _on_session_limit_reached(self, session_id: int) -> None:
+        with self._state_lock:
+            status, current_id, _ = self._session_manager.status()
+            if (
+                self._closed
+                or status != "awaiting_confirmation"
+                or current_id != session_id
+            ):
+                return
+            if self._auto_stop_session_id == session_id:
+                self._auto_stop_session_id = None
+                self._session_manager.cancel()
+                self._queue_generation += 1
+                self._pending_sources.clear()
+                playback = self._playback
+                if playback is not None:
+                    playback.end_session(session_id)
+                self._notify(
+                    "Terminó el temporizador; pausé la música y conservé la cola."
+                )
+                return
+            self._queue_generation += 1
+            self._pending_sources.clear()
+            playback = self._playback
+            if playback is not None:
+                playback.end_session(session_id)
+        self._notify(
+            "La sesión musical llegó a "
+            f"{self._session_duration_minutes} minutos "
+            "y se pausó. Conservé la canción y la cola. "
+            "Escribe /music session continue para continuar o "
+            "/music session stop para finalizar."
+        )
+
+    def _with_preferences(
+        self,
+        source: str,
+        use_preferences: bool | None,
+    ) -> str:
+        if (
+            source.startswith(("https://", "http://", "www."))
+            or _is_media_url(source)
+        ):
+            return source
+        apply_preferences = (
+            _is_broad_music_query(source)
+            if use_preferences is None
+            else use_preferences
+        )
+        if not self._behavior_settings.respect_requested_context:
+            apply_preferences = False
+        if not apply_preferences:
+            return source
+        if self._music_library is None:
+            with self._state_lock:
+                provider = self._music_preferences_provider
+            preferences = provider() if provider is not None else []
+        else:
+            self._import_legacy_preferences()
+            preferences = [
+                item.value
+                for item in self._music_library.list_preferences()
+            ]
+            recommendations = build_recommendations(
+                self._music_library.list_preferences(),
+                self._music_library.list_favorites(),
+                self._music_library.list_history(
+                    self._behavior_settings.history_context_limit
+                ),
+                limit=self._behavior_settings.mix_length,
+                feedback=self._music_library.list_feedback(100),
+            )
+            for recommendation in recommendations:
+                command, separator, value = recommendation.command.partition(" ")
+                if (
+                    separator
+                    and command in ("/artist", "/play")
+                    and value.strip()
+                    and all(
+                        value.casefold() != existing.casefold()
+                        for existing in preferences
+                    )
+                ):
+                    preferences.append(value.strip())
+                if len(preferences) >= 3:
+                    break
+        return (
+            f"{source} {' '.join(preferences[:3])}"
+            if preferences
+            else source
+        )
+
+    def _remove_pending_source(self, request_id: int) -> None:
+        with self._state_lock:
+            self._pending_sources = deque(
+                entry
+                for entry in self._pending_sources
+                if entry[0] != request_id
+            )
 
     def _is_current_request(self, generation: int) -> bool:
         with self._state_lock:
-            return not self._closed and generation == self._generation
+            return not self._closed and generation == self._queue_generation
+
+    def _is_current_playlist_import(
+        self,
+        request_id: int,
+        import_job: tuple[int, int, bool, str],
+    ) -> bool:
+        with self._state_lock:
+            return (
+                not self._closed
+                and self._playlist_import_jobs.get(request_id) == import_job
+                and import_job[0] == self._profile_generation
+            )
+
+    def _load_saved_playback_session(self) -> dict[str, object] | None:
+        library = self._music_library
+        if library is None:
+            return None
+        if not self._behavior_settings.resume_session:
+            library.clear_playback_session()
+            return None
+        snapshot = library.load_playback_session()
+        if snapshot is None:
+            return None
+        saved_at = snapshot.get("saved_at")
+        if not isinstance(saved_at, str):
+            raise ValueError("La sesión guardada no incluye su fecha de guardado.")
+        try:
+            saved_time = datetime.fromisoformat(saved_at)
+        except ValueError as error:
+            raise ValueError(
+                "La fecha de la sesión musical guardada no es válida."
+            ) from error
+        if saved_time.tzinfo is None:
+            saved_time = saved_time.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - saved_time.astimezone(timezone.utc)
+        if age > timedelta(
+            hours=self._behavior_settings.session_expiration_hours
+        ):
+            library.clear_playback_session()
+            log_process(
+                "music",
+                "Se descartó una sesión musical vencida",
+                status="INFO",
+            )
+            return None
+        if age < timedelta(minutes=-5):
+            raise ValueError(
+                "La fecha de la sesión musical guardada está en el futuro."
+            )
+        current_track = snapshot.get("current_track")
+        queued_tracks = snapshot.get("queued_tracks", [])
+        history_tracks = snapshot.get("history_tracks", [])
+        if current_track is not None and not isinstance(current_track, Mapping):
+            raise ValueError("La canción actual guardada no es válida.")
+        if not isinstance(queued_tracks, list) or not isinstance(
+            history_tracks, list
+        ):
+            raise ValueError("La cola o el historial guardados no son válidos.")
+        return snapshot
+
+    def _restore_saved_playback_session(
+        self,
+        snapshot: Mapping[str, object],
+        playback: PlaybackController,
+    ) -> None:
+        current_data = snapshot.get("current_track")
+        queued_data = snapshot.get("queued_tracks", [])
+        history_data = snapshot.get("history_tracks", [])
+        if not isinstance(queued_data, list) or not isinstance(
+            history_data, list
+        ):
+            raise ValueError("La cola o el historial guardados no son válidos.")
+        if isinstance(current_data, Mapping):
+            current_track = self._resolve_saved_track(current_data)
+        else:
+            current_track = None
+        queued_tracks = [
+            self._resolve_saved_track(track)
+            for track in queued_data
+            if isinstance(track, Mapping)
+        ]
+        if current_track is None and queued_tracks:
+            current_track = queued_tracks.pop(0)
+        history_tracks = [
+            self._resolve_saved_track(track)
+            for track in history_data[-4:]
+            if isinstance(track, Mapping)
+        ]
+        pending_searches = snapshot.get("pending_searches", [])
+        if not isinstance(pending_searches, list) or any(
+            not isinstance(query, str) or not query.strip()
+            for query in pending_searches
+        ):
+            raise ValueError("Las búsquedas guardadas no son válidas.")
+        if current_track is None:
+            if not pending_searches:
+                raise ValueError("No hay contenido guardado para reanudar.")
+            for query in pending_searches:
+                self.enqueue(query)
+            library = self._music_library
+            if library is not None:
+                library.clear_playback_session()
+            with self._state_lock:
+                self._saved_playback_session = None
+            return
+        position = snapshot.get("position_seconds", 0.0)
+        if (
+            not isinstance(position, (int, float))
+            or isinstance(position, bool)
+            or not math.isfinite(position)
+            or position < 0
+        ):
+            raise ValueError("La posición guardada de reproducción no es válida.")
+        repeat_mode = snapshot.get("repeat_mode", "off")
+        if repeat_mode not in ("off", "track", "playlist"):
+            raise ValueError("El modo de repetición guardado no es válido.")
+        shuffle = snapshot.get("shuffle", False)
+        if not isinstance(shuffle, bool):
+            raise ValueError("El modo aleatorio guardado no es válido.")
+        volume = snapshot.get("volume", 70)
+        if (
+            not isinstance(volume, int)
+            or isinstance(volume, bool)
+            or not 0 <= volume <= 100
+        ):
+            raise ValueError("El volumen guardado no es válido.")
+        playback.restore_session(
+            current_track,
+            queued_tracks,
+            history_tracks,
+            float(position),
+            repeat_mode,
+            shuffle,
+            volume,
+        )
+        for query in pending_searches:
+            self.enqueue(query)
+        library = self._music_library
+        if library is not None:
+            library.clear_playback_session()
+        with self._state_lock:
+            self._saved_playback_session = None
+
+    @staticmethod
+    def _resolve_saved_track(track_data: Mapping[str, object]) -> Track:
+        title = track_data.get("title")
+        artist = track_data.get("artist", "")
+        source_url = track_data.get("source_url")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("Una canción guardada no tiene un título válido.")
+        if not isinstance(artist, str):
+            artist = ""
+        if not isinstance(source_url, str) or not source_url.strip():
+            source_url = None
+        query = source_url or " ".join(
+            part for part in (title.strip(), artist.strip()) if part
+        )
+        track = next(iter_tracks(query, result_limit=1), None)
+        if track is None:
+            raise LookupError(f"No se pudo resolver la canción guardada «{title}».")
+        return track
+
+    def _ensure_started(self) -> None:
+        if not self._started or self._closed:
+            raise RuntimeError("El controlador de música no está iniciado.")
+
+    def _require_music_library(self) -> MusicLibrary:
+        if self._music_library is None:
+            raise RuntimeError("La biblioteca musical no está disponible.")
+        return self._music_library
+
+    def _import_legacy_preferences(self) -> None:
+        library = self._music_library
+        if library is None or library.legacy_preferences_imported():
+            return
+        with self._state_lock:
+            provider = self._music_preferences_provider
+        if provider is None:
+            return
+        try:
+            imported = library.import_legacy_preferences(provider())
+        except Exception as error:
+            log_process(
+                "music",
+                f"No se pudieron importar las preferencias antiguas: {error}",
+                status="ERROR",
+            )
+            self._notify(
+                f"No pude copiar las preferencias musicales antiguas: {error}"
+            )
+            return
+        if imported:
+            log_process(
+                "music",
+                "Preferencias musicales antiguas copiadas al perfil activo",
+                status="OK",
+            )
+
+    def _record_track_event(
+        self,
+        track: Track,
+        event: str,
+        played_seconds: float,
+    ) -> None:
+        library = self._music_library
+        if library is None:
+            return
+        track_key = music_track_key(
+            track.source_id,
+            track.title,
+            track.artist,
+        )
+        if event == "started":
+            with self._state_lock:
+                self._current_track_context = self._track_contexts.get(
+                    track_key,
+                    "",
+                )
+        library.record_playback_event(
+            event=event,
+            track_key=track_key,
+            title=track.title,
+            artist=track.artist,
+            genre=track.genre,
+            source=track.title,
+            duration=track.duration,
+            played_seconds=played_seconds,
+        )
+        with self._state_lock:
+            settings = self._behavior_settings
+            context = self._current_track_context
+        if (
+            event == "skipped"
+            and settings.feedback_enabled
+            and played_seconds < 30
+        ):
+            library.record_feedback(
+                track_key=track_key,
+                title=track.title,
+                artist=track.artist,
+                genre=track.genre,
+                response="skip",
+                context=context,
+            )
+        elif event == "completed" and settings.feedback_enabled:
+            self._maybe_prompt_for_feedback(track, track_key, context)
+
+    def _maybe_prompt_for_feedback(
+        self,
+        track: Track,
+        track_key: str,
+        context: str,
+    ) -> None:
+        with self._state_lock:
+            if self._closed or self._feedback_pending is not None:
+                return
+            self._feedback_tracks_since_prompt += 1
+            if self._feedback_tracks_since_prompt < self._feedback_next_prompt:
+                return
+            self._feedback_tracks_since_prompt = 0
+            settings = self._behavior_settings
+            self._feedback_next_prompt = random.randint(
+                settings.feedback_interval_min,
+                settings.feedback_interval_max,
+            )
+            timer = threading.Timer(
+                settings.feedback_timeout_seconds,
+                self._expire_feedback,
+                args=(track_key,),
+            )
+            timer.daemon = True
+            self._feedback_pending = (track, context, timer)
+            timer.start()
+        self._notify(f"¿Te gustó «{track.title}»?")
+
+    def _expire_feedback(self, track_key: str) -> None:
+        with self._state_lock:
+            pending = self._feedback_pending
+            if pending is None:
+                return
+            track, context, _ = pending
+            if music_track_key(
+                track.source_id,
+                track.title,
+                track.artist,
+            ) != track_key:
+                return
+            self._feedback_pending = None
+            library = self._music_library
+            if library is not None:
+                library.record_feedback(
+                    track_key=track_key,
+                    title=track.title,
+                    artist=track.artist,
+                    genre=track.genre,
+                    response="no_response",
+                    context=context,
+                )
+
+    def _expire_queue_clear_confirmation(self) -> None:
+        with self._state_lock:
+            self._queue_clear_confirmation = None
+
+    def _respond_to_feedback(self, response: object) -> ModuleResponse:
+        response_map = {
+            "like_strong": ("like_strong", "Listo, anotado."),
+            "like": ("like", "Qué bueno, lo tendré en cuenta."),
+            "dislike": ("dislike", "Entendido, no la pongo más."),
+            "neutral": ("neutral", "Anotado."),
+        }
+        if not isinstance(response, str) or response not in response_map:
+            raise ValueError("La respuesta de feedback no es válida.")
+        with self._state_lock:
+            pending = self._feedback_pending
+            if pending is None or not self._behavior_settings.feedback_enabled:
+                return ModuleResponse({"handled": False})
+            self._feedback_pending = None
+            track, context, timer = pending
+            timer.cancel()
+            library = self._music_library
+            if library is None:
+                raise RuntimeError(
+                    "La biblioteca de feedback no está disponible."
+                )
+            saved_response, message = response_map[response]
+            library.record_feedback(
+                track_key=music_track_key(
+                    track.source_id,
+                    track.title,
+                    track.artist,
+                ),
+                title=track.title,
+                artist=track.artist,
+                genre=track.genre,
+                response=saved_response,
+                context=context,
+            )
+        return ModuleResponse({"handled": True, "text": message})
 
     def _notify(self, message: str) -> None:
+        with self._state_lock:
+            if self._closed:
+                return
         with self._status_lock:
             callback = self._status_callback
         if callback is not None:
             callback(message)
 
 
-def _is_broad_music_query(source: str) -> bool:
-    if source.startswith(("https://", "http://")):
+def _normalize_music_text(value: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", value.casefold())
+    return " ".join(
+        "".join(
+            character
+            for character in decomposed
+            if not unicodedata.combining(character)
+        ).split()
+    )
+
+
+def _find_music_profile(
+    profiles: list[MusicProfile],
+    requested_name: str,
+) -> MusicProfile | None:
+    normalized_name = " ".join(requested_name.casefold().split())
+    exact_matches = [
+        profile
+        for profile in profiles
+        if " ".join(profile.name.casefold().split()) == normalized_name
+    ]
+    if exact_matches:
+        return exact_matches[0]
+
+    def canonical_name(value: str) -> str:
+        normalized = " ".join(value.casefold().split())
+        if normalized.startswith("perfil "):
+            return normalized[7:].strip()
+        return normalized
+
+    requested_key = canonical_name(requested_name)
+    matches = [
+        profile
+        for profile in profiles
+        if canonical_name(profile.name) == requested_key
+    ]
+    if len(matches) > 1:
+        raise LookupError(
+            f"Hay varios perfiles que coinciden con «{requested_name.strip()}»."
+        )
+    return matches[0] if matches else None
+
+
+def _format_playlist_import_error(error: Exception) -> str:
+    detail = str(error).strip()
+    normalized_detail = detail.casefold()
+    if "playlist does not exist" in normalized_detail or (
+        "playlist not found" in normalized_detail
+    ):
+        return (
+            "YouTube no encuentra esa playlist. Revisa el enlace y confirma "
+            "que sea pública o no listada."
+        )
+    return detail or "Ocurrió un error inesperado."
+
+
+def _music_track_matches(
+    entity_type: str,
+    value: str,
+    track: Mapping[str, object],
+) -> bool:
+    field = {
+        "song": "title",
+        "artist": "artist",
+        "genre": "genre",
+    }.get(entity_type)
+    if field is None:
         return False
+    target = _normalize_music_text(value)
+    candidate = _normalize_music_text(str(track.get(field, "")))
+    if entity_type == "song":
+        return target == candidate
+    return bool(target) and (
+        target == candidate or f" {target} " in f" {candidate} "
+    )
+
+
+def _format_history(history: list[PlaybackHistoryEntry]) -> str:
+    outcomes = {
+        "playing": "en reproducción",
+        "completed": "completada",
+        "skipped": "omitida",
+        "stopped": "detenida",
+        "error": "con error",
+    }
+    lines = []
+    for item in history:
+        artist = f" — {item.artist}" if item.artist else ""
+        outcome = outcomes.get(item.outcome, item.outcome)
+        played = format_duration(item.played_seconds)
+        lines.append(
+            f"- {item.title}{artist} ({outcome}; escuchada {played})"
+        )
+    return "Historial musical reciente:\n" + "\n".join(lines)
+
+
+def _is_broad_music_query(source: str) -> bool:
     normalized = source.casefold().strip()
+    if normalized in {
+        "musica",
+        "música",
+        "canciones",
+        "algo de musica",
+        "algo de música",
+        "algo que me guste",
+    }:
+        return True
     genres = {
         "rock",
         "jazz",
@@ -736,15 +3495,25 @@ def _is_broad_music_query(source: str) -> bool:
     )
 
 
-def _looks_like_youtube_url(source: str) -> bool:
-    return source.casefold().startswith(
-        (
-            "http://",
-            "https://",
-            "www.",
-            "youtube.com/",
-            "m.youtube.com/",
-            "music.youtube.com/",
-            "youtu.be/",
+def _is_media_url(source: str) -> bool:
+    host = source.partition("/")[0]
+    return "." in host and " " not in host
+
+
+def _validate_youtube_playlist_url(source: str) -> str:
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("El enlace de la playlist no puede estar vacío.")
+    target = source.strip().rstrip(".,!?")
+    parsed = urlsplit(target)
+    if (
+        parsed.scheme.casefold() not in ("http", "https")
+        or parsed.hostname is None
+        or parsed.hostname.casefold()
+        not in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com")
+        or parsed.path.rstrip("/") != "/playlist"
+        or not any(parse_qs(parsed.query).get("list", []))
+    ):
+        raise ValueError(
+            "Usa un enlace de playlist de YouTube con el parámetro «list»."
         )
-    )
+    return target

@@ -1,40 +1,30 @@
 # `core/lifecycle.py` — ciclo de vida
 
-`ModuleLifecycle` lleva el estado de ejecución del Core y el orden de los
-módulos que iniciaron correctamente.
+`ModuleLifecycle` activa módulos únicamente cuando Core despacha una solicitud.
+`start()` marca el coordinador como disponible, sin iniciar los módulos
+registrados; `acquire(module_id)` crea la instancia diferida si corresponde,
+ejecuta su `start()` y registra el despacho en curso. `release(module_id)`
+programa la descarga cuando termina la última solicitud activa.
 
-## Inicio
+## Inactividad y trabajo en segundo plano
 
-`start()` lanza `RuntimeError` si el Core ya está iniciado. En otro caso, marca
-el Core como activo e inicia los módulos en orden de registro. Un módulo solo
-se considera iniciado después de que su `start()` retorna normalmente.
+El tiempo predeterminado es de 120 segundos, configurable al construir `Core`.
+Una nueva solicitud cancela el temporizador anterior. Cuando vence, el módulo
+se detiene solo si no hay solicitudes activas. Si implementa `is_busy()` y
+devuelve `True`, Core conserva el módulo y vuelve a comprobarlo tras el mismo
+intervalo. THANIA usa esta protección para la reproducción, la cola y la
+ventana del reproductor musical.
 
-Si falla un inicio, el Core intenta detener, en orden inverso, los módulos que
-sí habían iniciado. El error original se propaga si la limpieza termina; si
-esta también falla, se lanza un `ExceptionGroup` que contiene ambos errores.
-El módulo cuyo `start()` falló no se añade a la lista de módulos que Core
-detiene. Por tanto, ese módulo debe limpiar sus propios recursos parciales
-antes de propagar el error.
+Los errores de inicio se propagan al despacho que intentó activar el módulo.
+Los errores de descarga automática se registran y se reintentan en el siguiente
+intervalo. El cierre explícito con `stop()` cancela los temporizadores y detiene
+en orden inverso todos los módulos activos; conserva los fallidos para permitir
+un nuevo intento.
 
-## Detención
+## Estado y concurrencia
 
-`stop()` intenta detener todos los módulos iniciados en orden inverso, incluso
-si alguno lanza una excepción. Los módulos detenidos correctamente se retiran
-del estado activo; los que fallan se conservan para que una llamada posterior
-a `stop()` pueda reintentar su cierre. Si queda algún módulo pendiente, el Core
-permanece marcado como activo y no permite iniciar de nuevo ni registrar
-módulos. Cada intento lanza un `ExceptionGroup` con los errores recopilados.
-
-Tras una detención normal, `stop()` puede llamarse otra vez sin efectos. Para
-que los reintentos sean seguros, la implementación de `stop()` de cada módulo
-debe tolerar repetición incluso si un intento anterior falló parcialmente.
-
-## Estado
-
-- `running`: indica si el Core está marcado como activo.
-- `is_started(module_id)`: indica si el inicio de ese módulo terminó
-  correctamente y todavía requiere limpieza, incluido un cierre que falló.
-
-El estado y la lista interna no están protegidos para acceso concurrente.
-`start` y `stop` son operaciones síncronas; deben coordinarse desde un único
-hilo o sincronizarse externamente.
+- `running`: indica que el Core acepta despachos.
+- `is_started(module_id)`: indica que el módulo ya inició y requiere descarga.
+- El ciclo de vida protege transiciones, solicitudes en curso y temporizadores
+  con un bloqueo. No serializa `handle`; cada módulo debe proteger su propio
+  estado frente a despachos concurrentes.

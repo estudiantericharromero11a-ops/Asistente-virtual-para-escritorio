@@ -17,6 +17,7 @@ pulido y nuevas capacidades.
 Actualmente disponible:
 
 - Chat local mediante Ollama.
+- Ollama se inicia al abrir THANIA y permanece activo durante la sesión.
 - Modelos de conversación, clasificación y embeddings seleccionables desde la
   interfaz entre los modelos instalados localmente en Ollama.
 - Respuestas por streaming en la interfaz.
@@ -25,13 +26,13 @@ Actualmente disponible:
 - Ajuste automático de la extensión de las respuestas.
 - Nuevas conversaciones y cancelación de la generación.
 - Copiado del historial al portapapeles.
-- Búsqueda y reproducción de música mediante el reproductor oficial de YouTube.
-- Búsqueda de vacantes en Get on Board y Computrabajo Colombia.
-- Clasificación local de stack, seniority, salario y señales de riesgo laboral.
-- Perfil laboral y ofertas guardados localmente en SQLite.
+- Búsqueda y reproducción de música por streaming con yt-dlp y VLC.
 - Recuerdos personales guardados localmente y recuperados por similitud.
 - Arquitectura modular coordinada por un Core central.
 - Registro de actividad y etapas del proceso en consola.
+
+El módulo de empleo está temporalmente desactivado; las peticiones laborales
+se envían al chat normal y no inician búsquedas.
 
 Capacidades mostradas en la interfaz pero todavía no implementadas:
 
@@ -57,22 +58,14 @@ También permite control directo de la generación:
 - Comandos como `silencio`, `detente`, `cállate` o `stop`.
 - Comando `/persona` para consultar o cambiar el estilo conversacional.
 
-### Búsqueda de empleo
+### Empleo
 
-El módulo laboral busca ofertas públicas y las ordena según las preferencias
-del perfil. Comandos disponibles:
-
-```text
-Busca empleos de Python remoto
-/perfil empleo
-/perfil empleo skills=Python,React; seniority=Senior; modality=Remoto; location=Colombia; minimum_salary=5000000
-/alertas empleo
-```
-
-La base de ofertas y el perfil se guardan en `%USERPROFILE%\.thania\jobs.sqlite3`.
-La clasificación con el modelo local seleccionado es orientativa; las fuentes públicas pueden
-cambiar o dejar de responder. Consulta [la documentación del módulo de empleo](docs/modules/job_module/README.md)
-para los detalles de fuentes y límites.
+La integración de búsqueda de empleo está temporalmente desactivada. El código
+y la documentación del módulo se conservan para una posible reactivación, pero
+los mensajes sobre vacantes se tratan como conversación normal: no se ejecutan
+búsquedas, scrapers ni operaciones sobre el perfil laboral. Consulta
+[la documentación del módulo](docs/modules/job_module/README.md) para conocer
+su estado y capacidades previstas.
 
 ### Memoria personal
 
@@ -98,30 +91,27 @@ de reiniciar; `/memoria reindexar` permite regenerarlos manualmente. El selector
 comprueba la capacidad de embeddings de Ollama, pero no estima el ajuste en RAM
 o VRAM.
 
-### Música desde YouTube
+### Música
 
-Para buscar canciones en YouTube, activa **YouTube Data API v3** en Google
-Cloud y crea una clave de API. En THANIA, abre **Configurar YouTube** en la
-sección **Música** de **Ajustes de interfaz**, pega la clave y pulsa
-**Guardar**. La aplicación la guarda en
-`.env` en la raíz del proyecto; el campo se limpia después de guardar y la
-clave no se vuelve a mostrar. Se aplica al instante, sin reiniciar. Desde el
-chat puedes pedir, por ejemplo, «pon Staring de Tipling Rock». Se abre el mini
-reproductor oficial de YouTube con sus controles y recomendaciones; se
-requiere conexión a Internet y Microsoft Edge WebView2 Runtime. El botón
-**Buscar en YouTube** abre una ventana integrada con los resultados de la
-última canción detectada; selecciona un resultado para reproducirlo. Si es la
-misma consulta que acaba de reproducirse, se reutilizan los resultados y se
-evita una segunda llamada a la API.
+THANIA integra un reproductor de escritorio en la interfaz de chat: yt-dlp
+busca el stream y VLC lo reproduce sin descargar la canción a disco. No se
+necesita una clave de API, Google Chrome ni parámetros adicionales. Instala
+VLC Media Player en el equipo y las dependencias Python desde
+`requirements.txt`. Se requiere conexión a Internet.
 
-Si solicitas música sin tener una clave, THANIA muestra los pasos en el chat y
-abre una guía con accesos a Google Cloud y el campo protegido para pegarla.
-La guía usa la paleta y tipografía elegidas en **Ajustes de interfaz**. Después
-de guardarla, vuelve a pedir la canción.
+También acepta URLs de YouTube y Spotify. Las playlists de YouTube se resuelven
+entrada por entrada; las URLs públicas de Spotify se leen desde su reproductor
+embebido y cada canción se busca en YouTube antes de enviarla a VLC. Por tanto,
+la reproducción usa el audio encontrado por yt-dlp y no reproduce directamente
+el catálogo privado de Spotify.
 
-La clave solo se usa para consultar YouTube Data API. No compartas el archivo
-`.env` ni la clave. Consulta la [guía del módulo de música](docs/modules/music_module/README.md)
-para los detalles de configuración y errores.
+Pide canciones en el chat o usa `/play canción`, `/queue canción`, `/queue`,
+`/pause`, `/resume`, `/skip` y `/stop`. Los controles rápidos también están en
+**Ajustes de interfaz**. Abre **Reproductor de música** desde la barra lateral
+para ver la canción actual, el progreso y ajustar el volumen. El botón
+**Cola de música** muestra los temas pendientes. Consulta la
+[guía del módulo de música](docs/modules/music_module/README.md) para más
+detalles.
 
 ### Arquitectura modular
 
@@ -130,22 +120,29 @@ multimedia y la coordinación mediante contratos comunes.
 
 ```text
 main.py
+  |-> application/
+       |-> bootstrap.py
+       |-> chat_router.py
+       |-> module_factories.py
   |-> Core
-       |-> Modulo de memoria
-       |-> Modulo IA
-       |-> Modulo musica
+       |-> módulos funcionales bajo demanda
   |-> Interfaz Tkinter
 ```
 
-El Core administra el registro, el ciclo de vida y el despacho de acciones.
-Los módulos pueden publicar eventos que el lanzador convierte en acciones
-visibles o llamadas a otros módulos.
+`main.py` solo delega el arranque a `application.bootstrap`; el enrutamiento del
+chat y las fábricas de módulos viven en archivos separados. El Core registra
+fábricas y crea/inicia cada módulo únicamente al recibir su primera solicitud.
+Tras dos minutos sin solicitudes activas, descarga el módulo; la música se
+mantiene mientras haya reproducción o elementos en cola. Ollama se inicia en
+segundo plano al abrir la interfaz y permanece activo durante la sesión. Al
+descargar IA, el contexto conversacional se conserva y Ollama sigue activo;
+al cerrar THANIA, solo se detiene el servidor si lo inició la aplicación.
 
 ## Tecnologías
 
 - Python
 - Tkinter
-- YouTube Data API v3 y pywebview para el reproductor musical oficial
+- yt-dlp y python-vlc para la reproducción musical
 - Ollama
 - Ollama con modelos locales seleccionables desde la interfaz
 - Modelo de embeddings local (memoria semántica, opcional)
@@ -253,7 +250,7 @@ modules/
   job_module/
     búsqueda laboral, perfil y análisis de ofertas
   music_module/
-    búsqueda y reproducción musical en YouTube
+    búsqueda y reproducción por streaming mediante yt-dlp y VLC
   interface/
     interfaz gráfica con Tkinter
   model_settings.py
@@ -320,13 +317,13 @@ Pendientes identificados en la revisión general:
   clasificación y respuesta.
 - [ ] **Memoria:** definir controles de privacidad y añadir opciones de
   exportación y borrado completo de recuerdos.
-- [ ] **Música:** evaluar persistencia opcional de la cola y mejorar los
-  mensajes ante errores de YouTube o límites de API.
+- [ ] **Música:** evaluar persistencia opcional de la cola y mejorar la
+  recuperación ante errores del stream o del reproductor.
 - [ ] **Core:** definir y probar garantías de concurrencia y cancelación entre
   módulos.
 - [ ] **Interfaz:** ampliar pruebas de accesibilidad y ventanas; separar
   responsabilidades conforme crezcan las funciones.
-- [ ] **Pruebas:** añadir pruebas de aceptación opcionales con Ollama y YouTube
+- [ ] **Pruebas:** añadir pruebas de aceptación opcionales con Ollama y streams
   reales, sin hacer depender de la red la suite normal.
 
 > Registro temporal: al implementar o modificar un pendiente, actualiza esta

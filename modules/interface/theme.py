@@ -191,6 +191,24 @@ def validate_color(value: str) -> str:
     return value.upper()
 
 
+def blend_colors(first: str, second: str, amount: float) -> str:
+    """Mezcla dos colores RGB con una proporción entre cero y uno."""
+    if not 0 <= amount <= 1:
+        raise ValueError("La proporción de mezcla debe estar entre cero y uno")
+    left = _rgb(first)
+    right = _rgb(second)
+    channels = (
+        round(start + (end - start) * amount)
+        for start, end in zip(left, right, strict=True)
+    )
+    return "#" + "".join(f"{channel:02X}" for channel in channels)
+
+
+def darken_color(color: str, amount: float = 0.8) -> str:
+    """Oscurece un color en la proporción indicada."""
+    return blend_colors(color, "#000000", amount)
+
+
 def contrast_ratio(foreground: str, background: str) -> float:
     """Calcula el contraste WCAG entre dos colores sRGB."""
     luminancia_texto = _luminancia(validate_color(foreground))

@@ -30,8 +30,13 @@ def default_settings() -> dict[str, Any]:
         "font_family": "Segoe UI",
         "font_scale": 1.0,
         "font_style": "Normal",
+        "music_player_corner_scale": 2,
+        "music_player_always_on_top": True,
+        "music_player_position": None,
         "numbers_same_as_primary": True,
         "on_primary_auto": True,
+        "scroll_on_user_message": True,
+        "scroll_during_thania_response": True,
     }
 
 
@@ -73,6 +78,67 @@ def validate_settings(value: object) -> dict[str, Any]:
     if style not in FONT_STYLES:
         raise ValueError("El estilo tipográfico no es válido")
 
+    if "music_player_corner_scale" in value:
+        music_player_corner_scale = value["music_player_corner_scale"]
+        if (
+            isinstance(music_player_corner_scale, bool)
+            or not isinstance(music_player_corner_scale, int)
+            or not 0 <= music_player_corner_scale <= 2
+        ):
+            raise ValueError(
+                "'music_player_corner_scale' debe ser un entero entre 0 y 2"
+            )
+    else:
+        legacy_corner_radius = value.get("music_player_corner_radius", 20)
+        if (
+            isinstance(legacy_corner_radius, bool)
+            or not isinstance(legacy_corner_radius, int)
+            or not 0 <= legacy_corner_radius <= 36
+        ):
+            raise ValueError(
+                "'music_player_corner_radius' debe ser un entero entre 0 y 36"
+            )
+        music_player_corner_scale = (
+            0 if legacy_corner_radius == 0
+            else 1 if legacy_corner_radius <= 12
+            else 2
+        )
+
+    music_player_always_on_top = value.get(
+        "music_player_always_on_top",
+        defaults["music_player_always_on_top"],
+    )
+    if not isinstance(music_player_always_on_top, bool):
+        raise ValueError("'music_player_always_on_top' debe ser booleano")
+
+    music_player_position = value.get(
+        "music_player_position",
+        defaults["music_player_position"],
+    )
+    if music_player_position is not None:
+        if (
+            not isinstance(music_player_position, dict)
+            or set(music_player_position) != {"x", "y"}
+        ):
+            raise ValueError(
+                "'music_player_position' debe contener coordenadas x e y"
+            )
+        x = music_player_position["x"]
+        y = music_player_position["y"]
+        if (
+            isinstance(x, bool)
+            or not isinstance(x, int)
+            or x < 0
+            or isinstance(y, bool)
+            or not isinstance(y, int)
+            or y < 0
+        ):
+            raise ValueError(
+                "'music_player_position' debe usar coordenadas "
+                "enteras no negativas"
+            )
+        music_player_position = {"x": x, "y": y}
+
     numbers_same = value.get(
         "numbers_same_as_primary", defaults["numbers_same_as_primary"]
     )
@@ -85,14 +151,32 @@ def validate_settings(value: object) -> dict[str, Any]:
     if not isinstance(on_primary_auto, bool):
         raise ValueError("'on_primary_auto' debe ser booleano")
 
+    scroll_on_user_message = value.get(
+        "scroll_on_user_message", defaults["scroll_on_user_message"]
+    )
+    if not isinstance(scroll_on_user_message, bool):
+        raise ValueError("'scroll_on_user_message' debe ser booleano")
+
+    scroll_during_thania_response = value.get(
+        "scroll_during_thania_response",
+        defaults["scroll_during_thania_response"],
+    )
+    if not isinstance(scroll_during_thania_response, bool):
+        raise ValueError("'scroll_during_thania_response' debe ser booleano")
+
     return {
         "palette": palette,
         "colors": colors,
         "font_family": family.strip(),
         "font_scale": float(scale),
         "font_style": style,
+        "music_player_corner_scale": music_player_corner_scale,
+        "music_player_always_on_top": music_player_always_on_top,
+        "music_player_position": music_player_position,
         "numbers_same_as_primary": numbers_same,
         "on_primary_auto": on_primary_auto,
+        "scroll_on_user_message": scroll_on_user_message,
+        "scroll_during_thania_response": scroll_during_thania_response,
     }
 
 

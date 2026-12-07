@@ -17,6 +17,30 @@ class OllamaServerTests(unittest.TestCase):
         get.return_value = Mock(status_code=200, text="Ollama is running")
         self.assertTrue(ollama_server.servidor_activo())
 
+    @patch.object(ollama_server, "_terminar_proceso")
+    @patch.object(ollama_server.time, "monotonic", return_value=1)
+    @patch.object(ollama_server.subprocess, "Popen")
+    @patch.object(ollama_server, "servidor_activo", return_value=False)
+    def test_start_stops_owned_process_when_session_closes(
+        self,
+        _server_active: Mock,
+        popen: Mock,
+        _monotonic: Mock,
+        terminate: Mock,
+    ) -> None:
+        process = Mock(pid=42)
+        process.poll.return_value = None
+        popen.return_value = process
+        cancel_event = Mock()
+        cancel_event.is_set.side_effect = (False, True)
+
+        with self.assertRaisesRegex(RuntimeError, "cancelado"):
+            ollama_server.iniciar_ollama(cancel_event=cancel_event)
+
+        _server_active.assert_called_once_with()
+        self.assertGreaterEqual(_monotonic.call_count, 2)
+        terminate.assert_called_once_with(process)
+
     @patch.object(ollama_server, "iniciar_ollama")
     @patch.object(
         ollama_server,
@@ -38,6 +62,7 @@ class OllamaServerTests(unittest.TestCase):
         self.assertEqual(response["message"]["content"], "OK")
         start_server.assert_called_once_with()
         chat.assert_called_once()
+        self.assertEqual(_server_active.call_count, 1)
 
     @patch.object(ollama_server, "iniciar_ollama")
     @patch.object(
@@ -66,6 +91,7 @@ class OllamaServerTests(unittest.TestCase):
         self.assertEqual(response["message"]["content"], "Recovered")
         start_server.assert_called_once_with()
         self.assertEqual(chat.call_count, 2)
+        self.assertEqual(_server_active.call_count, 3)
 
     @patch.object(ollama_server, "servidor_activo", return_value=False)
     @patch.object(ollama_server, "_detener_servidor_windows")
@@ -93,6 +119,7 @@ class OllamaServerTests(unittest.TestCase):
 
         terminate.assert_called_once_with(recovered_process)
         stop_server.assert_called_once_with()
+        _server_active.assert_called_once_with()
         self.assertIsNone(ollama_server._PROCESO_OLLAMA)
 
     @patch.object(ollama_server, "servidor_activo", return_value=False)
@@ -104,6 +131,7 @@ class OllamaServerTests(unittest.TestCase):
     ) -> None:
         ollama_server.detener_ollama()
         stop_server.assert_called_once_with()
+        _server_active.assert_called_once_with()
 
 
 if __name__ == "__main__":

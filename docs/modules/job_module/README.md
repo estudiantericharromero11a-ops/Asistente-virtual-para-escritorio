@@ -6,15 +6,17 @@ con el modelo de clasificación seleccionado en **Modelos de IA** y las guarda
 junto con el perfil local del usuario en
 `%USERPROFILE%\.thania\jobs.sqlite3`.
 
-En la aplicación principal está temporalmente inhabilitado: no abre la base de
-datos ni inicia scrapers. Si el usuario intenta buscar empleo, editar el perfil
-o abrir el radar, recibe un aviso de módulo inhabilitado.
+En la aplicación principal está temporalmente desactivado: no se registra su
+fábrica, no se abre la base de datos ni se inician scrapers. Los mensajes de
+empleo se procesan como conversación normal; no se buscan vacantes ni se
+ejecutan comandos de perfil. El código de este módulo se conserva para una
+posible reactivación posterior.
 
-La integración conserva la aplicación actual de escritorio: las búsquedas se
-solicitan desde el chat y sus resultados aparecen como respuesta de THANIA. No
-añade un servidor FastAPI ni una interfaz Next.js.
+El módulo está preparado para la aplicación de escritorio y no añade un
+servidor FastAPI ni una interfaz Next.js. Mientras esté desactivado, los
+comandos de ejemplo de esta página no se reconocen como comandos laborales.
 
-## Uso desde el chat
+## Comandos previstos si se reactiva
 
 - `Busca empleos de Python remoto`
 - `Encuentra vacantes de React en Colombia`

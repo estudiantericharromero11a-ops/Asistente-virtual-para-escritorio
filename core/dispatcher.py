@@ -27,58 +27,66 @@ class ModuleDispatcher:
         module_id: str,
         request: ModuleRequest,
         emit: EventHandler | None = None,
+        *,
+        log_request: bool = True,
     ) -> ModuleResponse:
         """Envía una solicitud al módulo especificado."""
         if not isinstance(request, ModuleRequest):
             raise TypeError("La solicitud debe ser ModuleRequest")
         if not self._registry.has_module(module_id):
             raise KeyError(f"El módulo '{module_id}' no está registrado")
-        if not self._lifecycle.running or not self._lifecycle.is_started(module_id):
-            raise RuntimeError(f"El módulo '{module_id}' no está iniciado")
-
-        module = self._registry.get_module(module_id)
-        cantidad_eventos = 0
-
-        def reenviar_evento(evento: ModuleEvent) -> None:
-            """Cuenta los eventos y los devuelve al solicitante."""
-            nonlocal cantidad_eventos
-            if not isinstance(evento, ModuleEvent):
-                raise TypeError(
-                    f"El módulo '{module_id}' debe emitir ModuleEvent"
-                )
-            if evento.source != module_id:
-                raise ValueError(
-                    f"El evento del módulo '{module_id}' declara un origen "
-                    f"distinto: '{evento.source}'"
-                )
-            cantidad_eventos += 1
-            if emit is not None:
-                emit(evento)
-
-        log_process(
-            "core.dispatcher",
-            f"Enviando acción '{request.action}' al módulo '{module_id}'",
-            status="RUN",
-        )
+        self._lifecycle.acquire(module_id)
         try:
-            respuesta = module.handle(request, reenviar_evento)
-            if not isinstance(respuesta, ModuleResponse):
-                raise TypeError(
-                    f"El módulo '{module_id}' debe devolver ModuleResponse"
+            module = self._registry.get_module(module_id)
+            cantidad_eventos = 0
+
+            def reenviar_evento(evento: ModuleEvent) -> None:
+                """Cuenta los eventos y los devuelve al solicitante."""
+                nonlocal cantidad_eventos
+                if not isinstance(evento, ModuleEvent):
+                    raise TypeError(
+                        f"El módulo '{module_id}' debe emitir ModuleEvent"
+                    )
+                if evento.source != module_id:
+                    raise ValueError(
+                        f"El evento del módulo '{module_id}' declara un origen "
+                        f"distinto: '{evento.source}'"
+                    )
+                cantidad_eventos += 1
+                if emit is not None:
+                    emit(evento)
+
+            if log_request:
+                log_process(
+                    "core.dispatcher",
+                    f"Enviando acción '{request.action}' al módulo "
+                    f"'{module_id}'",
+                    status="RUN",
                 )
-        except Exception as error:
-            log_process(
-                "core.dispatcher",
-                f"Error en '{module_id}.{request.action}': {type(error).__name__}",
-                status="ERROR",
-            )
-            raise
-        log_process(
-            "core.dispatcher",
-            f"Acción completada por '{module_id}'; eventos={cantidad_eventos}",
-            status="OK",
-        )
-        return respuesta
+            try:
+                respuesta = module.handle(request, reenviar_evento)
+                if not isinstance(respuesta, ModuleResponse):
+                    raise TypeError(
+                        f"El módulo '{module_id}' debe devolver ModuleResponse"
+                    )
+            except Exception as error:
+                log_process(
+                    "core.dispatcher",
+                    f"Error en '{module_id}.{request.action}': "
+                    f"{type(error).__name__}",
+                    status="ERROR",
+                )
+                raise
+            if log_request:
+                log_process(
+                    "core.dispatcher",
+                    f"Acción completada por '{module_id}'; "
+                    f"eventos={cantidad_eventos}",
+                    status="OK",
+                )
+            return respuesta
+        finally:
+            self._lifecycle.release(module_id)
 
     def dispatch_routed(
         self,

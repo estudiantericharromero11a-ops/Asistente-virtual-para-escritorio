@@ -1,5 +1,6 @@
-"""Pruebas del enrutamiento de búsquedas laborales desde el chat."""
+"""Pruebas de enrutamiento musical y desactivación de empleo."""
 
+from collections.abc import Callable
 import unittest
 from unittest.mock import Mock, patch
 
@@ -12,25 +13,23 @@ from modules.IA_module.intent_classifier import (
 from modules.model_settings import LocalModel, ModelPreferences
 
 
-class JobRoutingTests(unittest.TestCase):
+class ChatRoutingTests(unittest.TestCase):
     @patch(
         "modules.IA_module.adapter.detectar_intenciones_media",
         return_value=(),
     )
-    @patch(
-        "modules.IA_module.adapter.detectar_busqueda_empleo",
-        return_value=None,
-    )
     def test_question_about_thania_is_sent_to_the_model(
         self,
-        _detect_job: Mock,
         _detect_media: Mock,
     ) -> None:
         module = IAModule()
         module._contexto = Mock()
-        module._contexto.responder.side_effect = (
-            lambda _text, emitir: emitir("Puedo ayudarte con preguntas.")
-        )
+
+        def responder(texto: str, emitir: Callable[[str], None]) -> None:
+            self.assertEqual(texto, "para que sirves thania")
+            emitir("Puedo ayudarte con preguntas.")
+
+        module._contexto.responder.side_effect = responder
         events = []
 
         response = module.handle(
@@ -43,61 +42,48 @@ class JobRoutingTests(unittest.TestCase):
             "Puedo ayudarte con preguntas.",
         )
         self.assertEqual(events[0].payload["text"], "Puedo ayudarte con preguntas.")
+        _detect_media.assert_called_once()
 
     @patch(
         "modules.IA_module.adapter.detectar_intenciones_media",
-        return_value=(MediaIntent(action="pause_music", query=""),),
+        return_value=(),
     )
-    @patch(
-        "modules.IA_module.adapter.detectar_busqueda_empleo",
-        return_value="ingenieros de sistemas",
-    )
-    def test_job_search_takes_priority_over_media_controls(
+    def test_job_search_request_falls_back_to_normal_chat(
         self,
-        detect_job: Mock,
-        detect_media: Mock,
+        _detect_media: Mock,
     ) -> None:
-        module = IAModule(
-            model_preferences=ModelPreferences(
-                chat_model="chat-model",
-                classification_model="classifier-model",
-                embedding_model="embed-model",
-            )
-        )
+        module = IAModule()
         module._contexto = Mock()
+
+        def responder(texto: str, emitir: Callable[[str], None]) -> None:
+            self.assertIn("trabajos", texto)
+            emitir("Puedo conversar sobre empleo, pero no buscar vacantes.")
+
+        module._contexto.responder.side_effect = responder
         events = []
 
         response = module.handle(
             ModuleRequest(
                 "chat",
-                {"text": "ayudame a buscar trabajos par ingenieros de sistemas"},
+                {"text": "ayúdame a buscar trabajos para ingenieros de sistemas"},
             ),
             emit=events.append,
         )
 
-        detect_job.assert_called_once_with(
-            "ayudame a buscar trabajos par ingenieros de sistemas",
-            model="classifier-model",
-        )
-        detect_media.assert_not_called()
-        self.assertEqual(response.payload["intent"], "job_search")
-        self.assertEqual(events[0].name, "jobs.search")
         self.assertEqual(
-            events[0].payload["query"],
-            "ingenieros de sistemas",
+            response.payload["text"],
+            "Puedo conversar sobre empleo, pero no buscar vacantes.",
         )
+        self.assertEqual([event.name for event in events], ["chat.chunk"])
+        module._contexto.responder.assert_called_once()
+        _detect_media.assert_called_once()
 
     @patch(
         "modules.IA_module.adapter.detectar_intenciones_media",
         return_value=(MediaIntent(action="pause_music", query=""),),
     )
-    @patch(
-        "modules.IA_module.adapter.detectar_busqueda_empleo",
-        return_value=None,
-    )
     def test_music_control_emits_a_payload_free_event(
         self,
-        _detect_job: Mock,
         _detect_media: Mock,
     ) -> None:
         module = IAModule()
@@ -112,6 +98,7 @@ class JobRoutingTests(unittest.TestCase):
         self.assertEqual(response.payload["intent"], "pause_music")
         self.assertEqual(events[0].name, "music.pause")
         self.assertEqual(dict(events[0].payload), {})
+        _detect_media.assert_called_once()
 
     @patch(
         "modules.IA_module.intent_classifier.chat_ollama",
@@ -151,6 +138,7 @@ class JobRoutingTests(unittest.TestCase):
         )
 
         self.assertEqual(intent, MediaIntent("set_volume", "", 30))
+        _chat_ollama.assert_called_once()
 
     def test_missing_model_preferences_fall_back_to_installed_capable_models(
         self,

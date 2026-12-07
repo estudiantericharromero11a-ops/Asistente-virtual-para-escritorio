@@ -13,6 +13,25 @@ from modules.model_settings import LocalModel, ModelPreferences
 
 
 class MemoryChatIntegrationTests(unittest.TestCase):
+    def test_idle_ia_restart_keeps_context_and_external_ollama(self) -> None:
+        module = IAModule()
+        context = Mock()
+        module._contexto = context
+
+        with (
+            patch("modules.IA_module.adapter.detener_ollama") as stop_ollama,
+            patch(
+                "modules.IA_module.adapter.iniciar_ollama",
+                return_value=None,
+            ),
+            patch.object(module, "_resolve_installed_models"),
+        ):
+            module.stop()
+            module.start()
+
+        stop_ollama.assert_not_called()
+        self.assertIs(module._contexto, context)
+
     def test_memory_command_returns_text_without_calling_the_chat_model(self) -> None:
         memory = Mock()
         memory.handle.return_value = ModuleResponse(
@@ -124,10 +143,6 @@ class MemoryChatIntegrationTests(unittest.TestCase):
             patch(
                 "modules.IA_module.adapter.list_local_models",
                 return_value=(LocalModel("chat-model", ("completion",)),),
-            ),
-            patch(
-                "modules.IA_module.adapter.detectar_busqueda_empleo",
-                return_value=None,
             ),
             patch(
                 "modules.IA_module.adapter.detectar_intenciones_media",

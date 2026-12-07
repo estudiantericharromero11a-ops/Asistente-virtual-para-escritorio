@@ -1,19 +1,30 @@
 """Pruebas de validación y persistencia de ajustes visuales."""
 
+import ctypes
 import queue
 import re
 import struct
 import tempfile
 import unittest
+from ctypes import wintypes
+from io import BytesIO
 from pathlib import Path
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
+
+from PIL import Image, ImageDraw
 
 from modules.interface.chat_ui import ChatUI
-from modules.interface.youtube_settings_dialog import (
-    YOUTUBE_API_KEY_GUIDE,
-    YOUTUBE_API_LIBRARY_URL,
-    YouTubeSettingsDialog,
+from modules.interface.music_player_dialog import (
+    MusicPlayerDialog,
+    _cover_palette,
+    _create_circular_thumbnail,
+    _dominant_cover_color,
+    _thumbnail_for_surface,
+    _set_dwm_corner_style,
+    _top_level_hwnd,
 )
+from modules.interface.music_settings_dialog import MusicSettingsDialog
 from modules.interface.settings import (
     DEFAULT_COLORS,
     PALETTES,
@@ -24,25 +35,539 @@ from modules.interface.settings import (
 )
 from modules.interface.theme import (
     Theme,
+    blend_colors,
     contrast_feedback,
     contrast_ratio,
     correct_contrast_color,
+    darken_color,
 )
 
 
 class InterfaceSettingsTests(unittest.TestCase):
-    def test_apply_theme_synchronizes_colors_with_music_window(self) -> None:
+    def test_music_player_visibility_button_toggles_the_existing_dialog(self) -> None:
         ui = object.__new__(ChatUI)
-        ui.preferencias = default_settings()
-        ui.on_theme_change = Mock()
-        ui._aplicar_estilos_color = Mock()
-        ui._aplicar_fuentes = Mock()
-        ui._actualizar_estilo_ttk = Mock()
-        ui._actualizar_menus_ajustes = Mock()
+        ui._dialogo_musica = Mock()
+        ui._dialogo_musica.window.winfo_exists.return_value = True
 
-        ui.apply_theme()
+        ui.mostrar_reproductor_musica()
 
-        ui.on_theme_change.assert_called_once_with(ui.tema.colors)
+        ui._dialogo_musica.toggle_visibility.assert_called_once_with()
+        ui._dialogo_musica.window.lift.assert_not_called()
+
+    def test_music_dialog_can_hide_and_restore_without_closing(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog._closed = False
+        dialog._visible = True
+        dialog._always_on_top = True
+        dialog.window = Mock()
+
+        dialog.toggle_visibility()
+        dialog.window.withdraw.assert_called_once_with()
+
+        dialog.toggle_visibility()
+        dialog.window.deiconify.assert_called_once_with()
+        dialog.window.lift.assert_called_once_with()
+        dialog.window.attributes.assert_called_once_with("-topmost", True)
+        dialog.window.after_idle.assert_called_once_with(dialog._apply_topmost)
+        self.assertFalse(dialog._closed)
+        self.assertTrue(dialog._visible)
+
+    def test_music_volume_controls_clamp_and_schedule_the_requested_level(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog._last_volume = 98
+        dialog._pending_volume = None
+        dialog._volume_after = None
+        dialog._volume_sync_after = None
+        dialog.window = Mock()
+        dialog.window.after.return_value = "apply-volume"
+        dialog._draw_volume = Mock()
+
+        dialog._adjust_volume(5)
+
+        self.assertEqual(dialog._last_volume, 100)
+        self.assertEqual(dialog._pending_volume, 100)
+        dialog.window.after.assert_called_once_with(160, dialog._apply_volume)
+
+    def test_music_volume_state_does_not_overwrite_a_pending_selection(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog._pending_volume = 25
+        dialog._last_volume = 25
+        dialog._volume_sync_after = "sync-volume"
+        dialog.window = Mock()
+        dialog._set_thumbnail = Mock()
+        dialog._colors = DEFAULT_COLORS
+        dialog.title_label = Mock()
+        dialog.subtitle_label = Mock()
+        dialog.pause_button = Mock()
+        dialog.previous_button = Mock()
+        dialog.repeat_button = Mock()
+        dialog.shuffle_button = Mock()
+        dialog.stop_button = Mock()
+        dialog.skip_button = Mock()
+        dialog.elapsed_label = Mock()
+        dialog.duration_label = Mock()
+        dialog._duration = 120.0
+        dialog._track_title = "Canción"
+        dialog._active = True
+        dialog._pending_seek = None
+        dialog._seek_track_title = None
+        dialog._seek_after = None
+        dialog._seek_sync_after = None
+        dialog._draw_progress = Mock()
+        dialog._draw_volume = Mock()
+        state = {
+            "title": "Canción",
+            "duration": 120,
+            "elapsed": 30,
+            "active": True,
+            "thumbnail_url": None,
+            "paused": False,
+            "queued": [],
+            "volume": 70,
+            "repeat_current": False,
+            "repeat_mode": "off",
+            "shuffle": False,
+            "can_previous": False,
+            "can_replay": False,
+        }
+
+        dialog._render_state(state)
+
+        self.assertEqual(dialog._last_volume, 25)
+        self.assertEqual(dialog._pending_volume, 25)
+
+        state["volume"] = 25
+        dialog._render_state(state)
+
+        self.assertEqual(dialog._last_volume, 25)
+        self.assertIsNone(dialog._pending_volume)
+        dialog.window.after_cancel.assert_called_once_with("sync-volume")
+
+        state.update(
+            title="Última canción",
+            active=False,
+            can_replay=True,
+        )
+        dialog._render_state(state)
+
+        self.assertEqual(
+            dialog.pause_button.configure.call_args.kwargs["text"],
+            "↻",
+        )
+        self.assertEqual(
+            dialog.pause_button.configure.call_args.kwargs["command"],
+            dialog._replay_last,
+        )
+
+    def test_music_repeat_button_cycles_track_playlist_and_off_modes(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog._repeat_mode = "off"
+        dialog._repeat_current = False
+        dialog._colors = DEFAULT_COLORS
+        dialog.repeat_button = Mock()
+        dialog._send_command = Mock()
+
+        dialog._toggle_repeat()
+        dialog._toggle_repeat()
+        dialog._toggle_repeat()
+
+        self.assertEqual(
+            dialog._send_command.call_args_list,
+            [
+                call("/repeat track"),
+                call("/repeat playlist"),
+                call("/repeat off"),
+            ],
+        )
+
+    def test_music_shuffle_button_toggles_the_mode(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog._shuffle = False
+        dialog._colors = DEFAULT_COLORS
+        dialog.shuffle_button = Mock()
+        dialog._send_command = Mock()
+
+        dialog._toggle_shuffle()
+        dialog._toggle_shuffle()
+
+        self.assertEqual(
+            dialog._send_command.call_args_list,
+            [call("/shuffle on"), call("/shuffle off")],
+        )
+
+    def test_music_timeline_seeks_to_the_clicked_position(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog._duration = 120.0
+        dialog._track_title = "Canción"
+        dialog._active = True
+        dialog._pending_seek = None
+        dialog._seek_track_title = None
+        dialog._seek_after = None
+        dialog._seek_sync_after = None
+        dialog.progress = Mock()
+        dialog.progress.winfo_width.return_value = 204
+        dialog.elapsed_label = Mock()
+        dialog.window = Mock()
+        dialog.window.after.return_value = "apply-seek"
+        dialog._draw_progress = Mock()
+
+        dialog._seek_from_pointer(SimpleNamespace(x=102))
+
+        self.assertEqual(dialog._pending_seek, 60.0)
+        dialog.elapsed_label.configure.assert_called_once_with(text="01:00")
+        dialog.window.after.assert_called_once_with(160, dialog._apply_seek)
+
+        dialog._seek_to = Mock()
+        dialog.subtitle_label = Mock()
+        dialog._seek_sync_after = None
+        dialog._apply_seek()
+
+        dialog._seek_to.assert_called_once_with(60.0)
+        dialog.window.after.assert_called_with(
+            1500,
+            dialog._clear_pending_seek,
+        )
+
+    def test_music_dialog_can_change_always_on_top_live(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog.window = Mock()
+        dialog.window.winfo_exists.return_value = True
+
+        dialog.set_always_on_top(False)
+
+        self.assertFalse(dialog._always_on_top)
+        dialog.window.attributes.assert_called_once_with("-topmost", False)
+
+    def test_music_dialog_reasserts_topmost_after_focus_loss(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog.window = Mock()
+        dialog.window.winfo_exists.return_value = True
+        dialog._always_on_top = True
+        dialog._visible = True
+        dialog._closed = False
+        event = SimpleNamespace(widget=Mock())
+        event.widget.winfo_toplevel.return_value = dialog.window
+
+        dialog._schedule_topmost_restore(event)
+        dialog._apply_topmost()
+
+        dialog.window.after_idle.assert_called_once_with(dialog._apply_topmost)
+        dialog.window.attributes.assert_called_once_with("-topmost", True)
+
+        dialog._visible = False
+        dialog.window.attributes.reset_mock()
+        dialog._apply_topmost()
+        dialog.window.attributes.assert_not_called()
+
+    def test_music_dialog_saves_position_after_drag(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog.window = Mock()
+        dialog.window.winfo_width.return_value = 420
+        dialog.window.winfo_height.return_value = 155
+        dialog.window.winfo_reqwidth.return_value = 420
+        dialog.window.winfo_reqheight.return_value = 155
+        dialog._position = (300, 400)
+        dialog._drag_origin = (100, 100, 300, 400)
+        dialog._drag_bounds = (0, 0, 1920, 1080)
+        dialog._drag_moved = False
+        dialog._on_position_change = Mock()
+
+        with patch(
+            "modules.interface.music_player_dialog._work_area_bounds",
+            return_value=(0, 0, 1920, 1080),
+        ):
+            dialog._drag(SimpleNamespace(x_root=130, y_root=150))
+            dialog._finish_drag(SimpleNamespace(x_root=130, y_root=150))
+
+        dialog.window.geometry.assert_called_once_with("+330+450")
+        dialog._on_position_change.assert_called_once_with((330, 450))
+        self.assertIsNone(dialog._drag_origin)
+
+    def test_music_dialog_corner_style_updates_live_window(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog.window = Mock()
+        dialog.window.winfo_exists.return_value = True
+        dialog.window.wm_frame.return_value = "0x4D2"
+        dialog._corner_scale = 2
+        dialog._last_corner_scale_applied = None
+
+        with (
+            patch("modules.interface.music_player_dialog.sys.platform", "win32"),
+            patch(
+                "modules.interface.music_player_dialog._set_dwm_corner_style"
+            ) as set_corner_style,
+        ):
+            dialog._apply_corner_style()
+            dialog.set_corner_scale(0)
+            dialog.set_corner_scale(2)
+
+        self.assertEqual(
+            [call.args[1] for call in set_corner_style.call_args_list],
+            [2, 0, 2],
+        )
+        self.assertEqual(
+            set_corner_style.call_args_list[0].args[0].value,
+            1234,
+        )
+        self.assertEqual(dialog._corner_scale, 2)
+        self.assertEqual(dialog._last_corner_scale_applied, 2)
+
+    def test_music_dialog_does_not_cache_failed_corner_style(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog.window = Mock()
+        dialog.window.winfo_exists.return_value = True
+        dialog.window.wm_frame.return_value = "0x4D2"
+        dialog._corner_scale = 0
+        dialog._last_corner_scale_applied = None
+
+        with (
+            patch("modules.interface.music_player_dialog.sys.platform", "win32"),
+            patch(
+                "modules.interface.music_player_dialog._set_dwm_corner_style",
+                side_effect=OSError("DWM unavailable"),
+            ),
+            patch("modules.interface.music_player_dialog.log_process") as log,
+        ):
+            dialog._apply_corner_style()
+
+        self.assertIsNone(dialog._last_corner_scale_applied)
+        log.assert_called_once()
+
+    def test_music_dialog_uses_tk_top_level_hwnd_for_dwm(self) -> None:
+        window = Mock()
+        window.wm_frame.return_value = "0x1234"
+
+        hwnd = _top_level_hwnd(window)
+
+        self.assertEqual(hwnd.value, 0x1234)
+
+    def test_music_player_sets_native_rounded_or_square_corner_style(self) -> None:
+        for scale, expected_preference in ((0, 1), (1, 3), (2, 2)):
+            with self.subTest(scale=scale):
+                dwmapi = Mock()
+                dwmapi.DwmSetWindowAttribute.return_value = 0
+
+                with patch(
+                    "modules.interface.music_player_dialog.ctypes.windll",
+                    SimpleNamespace(dwmapi=dwmapi),
+                    create=True,
+                ):
+                    _set_dwm_corner_style(wintypes.HWND(1234), scale)
+
+                calls = dwmapi.DwmSetWindowAttribute.call_args_list
+                self.assertEqual([call.args[1] for call in calls], [33, 34])
+                corner_preference = ctypes.cast(
+                    calls[0].args[2],
+                    ctypes.POINTER(ctypes.c_uint32),
+                ).contents.value
+                border_color = ctypes.cast(
+                    calls[1].args[2],
+                    ctypes.POINTER(ctypes.c_uint32),
+                ).contents.value
+                self.assertEqual(corner_preference, expected_preference)
+                self.assertEqual(border_color, 0xFFFFFFFE)
+
+    def test_music_dialog_positions_inside_the_windows_work_area(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog.window = Mock()
+        dialog.window.winfo_width.return_value = 420
+        dialog.window.winfo_height.return_value = 155
+        dialog.window.winfo_reqwidth.return_value = 420
+        dialog.window.winfo_reqheight.return_value = 155
+
+        with patch(
+            "modules.interface.music_player_dialog._work_area_bounds",
+            return_value=(0, 0, 1920, 1080),
+        ):
+            dialog._position_bottom_right()
+
+        dialog.window.geometry.assert_called_once_with("+1488+913")
+
+    def test_music_dialog_schedules_state_drain_for_every_poll(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog._closed = False
+        dialog._request_pending = False
+        dialog.window = Mock()
+
+        with patch("modules.interface.music_player_dialog.threading.Thread") as thread:
+            dialog._request_state()
+
+        thread.assert_called_once()
+        thread.return_value.start.assert_called_once_with()
+        dialog.window.after.assert_called_once_with(100, dialog._drain_results)
+
+    def test_music_thumbnail_is_cropped_to_a_transparent_circle(self) -> None:
+        source = Image.new("RGB", (80, 40), "red")
+        buffer = BytesIO()
+        source.save(buffer, format="PNG")
+
+        thumbnail = _create_circular_thumbnail(buffer.getvalue(), 32)
+
+        self.assertEqual(thumbnail.size, (32, 32))
+        self.assertEqual(thumbnail.mode, "RGBA")
+        self.assertEqual(thumbnail.getpixel((0, 0))[3], 0)
+        self.assertEqual(thumbnail.getpixel((16, 16))[3], 255)
+        alpha_values = thumbnail.getchannel("A").getcolors(maxcolors=32 * 32)
+        self.assertIsNotNone(alpha_values)
+        self.assertTrue(
+            any(0 < alpha < 255 for _, alpha in alpha_values)
+        )
+
+    def test_music_cover_does_not_draw_a_separate_outline(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog.cover = Mock()
+        dialog.cover.winfo_width.return_value = 96
+        dialog.cover.winfo_height.return_value = 96
+        dialog._cover_image = None
+
+        dialog._draw_cover()
+
+        dialog.cover.create_oval.assert_not_called()
+
+    def test_music_thumbnail_antialiases_against_transparent_surface_color(self) -> None:
+        source = Image.new("RGB", (80, 40), "red")
+        buffer = BytesIO()
+        source.save(buffer, format="PNG")
+        thumbnail = _create_circular_thumbnail(buffer.getvalue(), 32)
+        surface = DEFAULT_COLORS["surface"]
+        surface_rgb = tuple(
+            int(surface[index:index + 2], 16)
+            for index in (1, 3, 5)
+        )
+
+        composited = _thumbnail_for_surface(thumbnail, surface)
+
+        self.assertEqual(composited.mode, "RGB")
+        self.assertEqual(composited.getpixel((0, 0)), surface_rgb)
+        self.assertEqual(composited.getpixel((16, 16)), (255, 0, 0))
+        colors = composited.getcolors(maxcolors=32 * 32)
+        self.assertIsNotNone(colors)
+        self.assertTrue(
+            any(
+                color != (255, 0, 0) and color != surface_rgb
+                for _, color in colors
+            )
+        )
+
+    def test_music_thumbnail_preserves_transparent_source_edges(self) -> None:
+        source = Image.new("RGBA", (80, 40), (0, 0, 0, 0))
+        source.paste((210, 50, 45, 255), (29, 10, 51, 30))
+        buffer = BytesIO()
+        source.save(buffer, format="PNG")
+
+        thumbnail = _create_circular_thumbnail(buffer.getvalue(), 32)
+        surface = DEFAULT_COLORS["surface"]
+        surface_rgb = tuple(
+            int(surface[index:index + 2], 16)
+            for index in (1, 3, 5)
+        )
+        composited = _thumbnail_for_surface(thumbnail, surface)
+
+        edge_pixel = composited.getpixel((16, 1))
+        self.assertLessEqual(
+            max(
+                abs(actual - expected)
+                for actual, expected in zip(edge_pixel, surface_rgb)
+            ),
+            5,
+        )
+        self.assertEqual(composited.getpixel((16, 16)), (210, 50, 45))
+
+    def test_music_thumbnail_fills_circle_after_cropping_dark_source_rim(self) -> None:
+        source = Image.new("RGB", (64, 64), (210, 96, 52))
+        ImageDraw.Draw(source).ellipse(
+            (0, 0, 63, 63),
+            outline=(0, 0, 0),
+            width=4,
+        )
+        buffer = BytesIO()
+        source.save(buffer, format="PNG")
+
+        thumbnail = _create_circular_thumbnail(buffer.getvalue(), 32)
+        edge_alpha = thumbnail.getpixel((1, 16))[3]
+        composited = _thumbnail_for_surface(
+            thumbnail,
+            DEFAULT_COLORS["surface"],
+        )
+
+        self.assertEqual(edge_alpha, 255)
+        self.assertGreater(composited.getpixel((1, 16))[0], 100)
+        self.assertEqual(composited.getpixel((16, 16)), (210, 96, 52))
+
+    def test_music_thumbnail_draws_antialiased_adaptive_ring(self) -> None:
+        source = Image.new("RGB", (96, 96), (210, 96, 52))
+        buffer = BytesIO()
+        source.save(buffer, format="PNG")
+        thumbnail = _create_circular_thumbnail(buffer.getvalue(), 96)
+        surface = DEFAULT_COLORS["surface"]
+        surface_rgb = tuple(
+            int(surface[index:index + 2], 16)
+            for index in (1, 3, 5)
+        )
+        ring_color = DEFAULT_COLORS["primary"]
+        ring_rgb = tuple(
+            int(ring_color[index:index + 2], 16)
+            for index in (1, 3, 5)
+        )
+        composited = _thumbnail_for_surface(thumbnail, surface, ring_color)
+        colors = composited.getcolors(maxcolors=96 * 96)
+        self.assertIsNotNone(colors)
+        color_values = {color for _, color in colors}
+
+        self.assertIn(ring_rgb, color_values)
+        self.assertTrue(
+            any(
+                color not in (surface_rgb, (210, 96, 52), ring_rgb)
+                for color in color_values
+            )
+        )
+        self.assertEqual(composited.getpixel((48, 48)), (210, 96, 52))
+        for point in ((1, 48), (94, 48), (48, 1), (48, 94)):
+            self.assertNotEqual(composited.getpixel(point), surface_rgb)
+
+    def test_music_player_palette_adapts_to_cover_and_keeps_contrast(self) -> None:
+        accent_color = "#" + "C7682D"
+        cover = Image.new("RGB", (32, 32), accent_color)
+        base_colors = default_settings()["colors"]
+        accent = _dominant_cover_color(cover)
+
+        self.assertEqual(accent, accent_color)
+        palette = _cover_palette(accent, base_colors)
+
+        self.assertNotEqual(palette["surface"], base_colors["surface"])
+        self.assertNotEqual(palette["background"], base_colors["background"])
+        self.assertGreaterEqual(
+            contrast_ratio(palette["text"], palette["surface_alt"]),
+            4.5,
+        )
+        self.assertGreaterEqual(
+            contrast_ratio(palette["muted"], palette["surface_alt"]),
+            3.0,
+        )
+        self.assertGreaterEqual(
+            contrast_ratio(palette["numbers"], palette["surface_alt"]),
+            4.5,
+        )
+        self.assertGreaterEqual(
+            contrast_ratio(palette["primary"], palette["surface_alt"]),
+            4.5,
+        )
+        self.assertGreaterEqual(
+            contrast_ratio(palette["border"], palette["surface_alt"]),
+            3.0,
+        )
+        self.assertGreaterEqual(
+            contrast_ratio(palette["on_primary"], palette["primary"]),
+            4.5,
+        )
+
+        blue_cover = Image.new("RGB", (32, 32), "#" + "2879C8")
+        blue_palette = _cover_palette(
+            _dominant_cover_color(blue_cover),
+            base_colors,
+        )
+        self.assertNotEqual(palette["background"], blue_palette["background"])
+        self.assertEqual(_cover_palette(None, base_colors), base_colors)
 
     def test_chat_stays_disabled_until_startup_welcome_is_ready(self) -> None:
         ui = object.__new__(ChatUI)
@@ -92,6 +617,15 @@ class InterfaceSettingsTests(unittest.TestCase):
         self.assertEqual(settings["palette"], "Cielo")
         self.assertEqual(settings["colors"], PALETTES["Cielo"])
 
+    def test_theme_color_helpers_blend_and_validate_proportions(self) -> None:
+        first = DEFAULT_COLORS["background"]
+        second = DEFAULT_COLORS["text"]
+        self.assertEqual(blend_colors(first, second, 0), first)
+        self.assertEqual(blend_colors(first, second, 1), second)
+        self.assertEqual(darken_color(first, 0), first)
+        with self.assertRaisesRegex(ValueError, "proporción"):
+            blend_colors(first, second, 1.1)
+
     def test_builtin_palettes_define_every_color_role(self) -> None:
         for name, palette in PALETTES.items():
             with self.subTest(palette=name):
@@ -107,8 +641,13 @@ class InterfaceSettingsTests(unittest.TestCase):
         settings["font_family"] = "Arial"
         settings["font_scale"] = 1.25
         settings["font_style"] = "Cursiva"
+        settings["music_player_corner_scale"] = 1
+        settings["music_player_always_on_top"] = False
+        settings["music_player_position"] = {"x": 275, "y": 410}
         settings["numbers_same_as_primary"] = False
         settings["on_primary_auto"] = False
+        settings["scroll_on_user_message"] = False
+        settings["scroll_during_thania_response"] = False
         settings["colors"]["numbers"] = "#" + "A1B2C3"
         settings["colors"]["on_primary"] = "#" + "D4E5F6"
 
@@ -121,9 +660,17 @@ class InterfaceSettingsTests(unittest.TestCase):
         self.assertEqual(loaded["font_family"], "Arial")
         self.assertEqual(loaded["font_scale"], 1.25)
         self.assertEqual(loaded["font_style"], "Cursiva")
+        self.assertEqual(loaded["music_player_corner_scale"], 1)
+        self.assertFalse(loaded["music_player_always_on_top"])
+        self.assertEqual(
+            loaded["music_player_position"],
+            {"x": 275, "y": 410},
+        )
         self.assertEqual(loaded["palette"], "Personalizada")
         self.assertFalse(loaded["numbers_same_as_primary"])
         self.assertFalse(loaded["on_primary_auto"])
+        self.assertFalse(loaded["scroll_on_user_message"])
+        self.assertFalse(loaded["scroll_during_thania_response"])
         self.assertEqual(loaded["colors"]["numbers"], "#" + "A1B2C3")
         self.assertEqual(loaded["colors"]["on_primary"], "#" + "D4E5F6")
 
@@ -138,10 +685,91 @@ class InterfaceSettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "entre 70% y 160%"):
             validate_settings(settings)
 
+    def test_music_player_corner_scale_is_validated(self) -> None:
+        for invalid_scale in (-1, 3, 1.5, True):
+            settings = default_settings()
+            settings["music_player_corner_scale"] = invalid_scale
+            with self.subTest(scale=invalid_scale):
+                with self.assertRaisesRegex(ValueError, "entero entre 0 y 2"):
+                    validate_settings(settings)
+
+    def test_music_player_always_on_top_must_be_boolean(self) -> None:
+        settings = default_settings()
+        settings["music_player_always_on_top"] = "true"
+
+        with self.assertRaisesRegex(ValueError, "debe ser booleano"):
+            validate_settings(settings)
+
+    def test_music_player_position_requires_nonnegative_integer_coordinates(
+        self,
+    ) -> None:
+        for position in (
+            {"x": True, "y": 10},
+            {"x": 10, "y": -1},
+            {"x": 10.5, "y": 20},
+            {"x": 10},
+        ):
+            settings = default_settings()
+            settings["music_player_position"] = position
+            with self.subTest(position=position):
+                with self.assertRaisesRegex(ValueError, "music_player_position"):
+                    validate_settings(settings)
+
+    def test_existing_settings_receive_music_corner_scale_default(self) -> None:
+        settings = default_settings()
+        settings.pop("music_player_corner_scale")
+
+        normalized = validate_settings(settings)
+
+        self.assertEqual(normalized["music_player_corner_scale"], 2)
+
+    def test_legacy_music_corner_radius_maps_to_native_corner_scale(self) -> None:
+        for radius, expected_scale in ((0, 0), (8, 1), (28, 2)):
+            settings = default_settings()
+            settings.pop("music_player_corner_scale")
+            settings["music_player_corner_radius"] = radius
+
+            with self.subTest(radius=radius):
+                normalized = validate_settings(settings)
+
+            self.assertEqual(
+                normalized["music_player_corner_scale"],
+                expected_scale,
+            )
+
     def test_missing_preferences_use_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             loaded = load_settings(Path(directory) / "missing.json")
         self.assertEqual(loaded, default_settings())
+
+    def test_legacy_music_transparency_preference_is_ignored(self) -> None:
+        settings = default_settings()
+        settings["music_player_transparency"] = 75
+
+        normalized = validate_settings(settings)
+
+        self.assertNotIn("music_player_transparency", normalized)
+
+    def test_existing_preferences_receive_scroll_defaults(self) -> None:
+        settings = default_settings()
+        settings.pop("scroll_on_user_message")
+        settings.pop("scroll_during_thania_response")
+
+        normalized = validate_settings(settings)
+
+        self.assertTrue(normalized["scroll_on_user_message"])
+        self.assertTrue(normalized["scroll_during_thania_response"])
+
+    def test_scroll_preferences_must_be_boolean(self) -> None:
+        for preference in (
+            "scroll_on_user_message",
+            "scroll_during_thania_response",
+        ):
+            settings = default_settings()
+            settings[preference] = "true"
+            with self.subTest(preference=preference):
+                with self.assertRaisesRegex(ValueError, "debe ser booleano"):
+                    validate_settings(settings)
 
     def test_text_tokens_and_ocean_palette_meet_wcag_contrast(self) -> None:
         for name, palette in PALETTES.items():
@@ -264,6 +892,160 @@ class InterfaceSettingsTests(unittest.TestCase):
         )
         user_bubble.pack_configure.assert_called_with(padx=(101, 0))
 
+    def test_adding_chat_message_does_not_reapply_theme_to_the_whole_ui(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.contenedor_mensajes = Mock()
+        ui.canvas = Mock()
+        ui.canvas.winfo_width.return_value = 500
+        ui.tema = Theme(default_settings())
+        ui._avatar_mensaje = object()
+        ui._mensajes_visuales = []
+        ui._mensajes = []
+        ui._registrar_arbol_tema = Mock()
+        ui.apply_theme = Mock()
+        ui._desplazar_al_final = Mock()
+
+        with (
+            patch("modules.interface.chat_ui.tk.Frame") as frame,
+            patch("modules.interface.chat_ui.tk.Label") as label,
+        ):
+            bubble = ui._agregar_mensaje(
+                "user",
+                "Hola",
+                auto_scroll=False,
+            )
+
+        ui.apply_theme.assert_not_called()
+        ui._registrar_arbol_tema.assert_called_once_with(frame.return_value)
+        self.assertIs(bubble, label.return_value)
+        self.assertEqual(
+            label.call_args.kwargs["bg"],
+            ui.tema.colors["surface_alt"],
+        )
+
+    def test_sending_message_obeys_scroll_preferences(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui._cerrando = False
+        ui._iniciando = False
+        ui.ocupado = False
+        ui._placeholder_activo = False
+        ui.entrada = Mock()
+        ui.entrada.get.return_value = "Hola"
+        ui.tema = Theme(default_settings())
+        ui.preferencias = default_settings()
+        ui.preferencias["scroll_on_user_message"] = False
+        ui.iniciar_generacion = None
+        ui._generacion_cancelada = False
+        ui._actualizar_estado_botones = Mock()
+        ui._agregar_mensaje = Mock()
+        ui._actualizar_titulo_chat = Mock()
+
+        with (
+            patch("modules.interface.chat_ui.threading.Thread") as thread,
+            patch("modules.interface.chat_ui.log_process"),
+        ):
+            ui.enviar()
+
+        self.assertEqual(
+            ui._agregar_mensaje.call_args_list,
+            [
+                unittest.mock.call("user", "Hola", auto_scroll=False),
+                unittest.mock.call("assistant", "", auto_scroll=False),
+            ],
+        )
+        thread.return_value.start.assert_called_once_with()
+
+    def test_thania_scrolls_on_completion_when_stream_follow_is_disabled(
+        self,
+    ) -> None:
+        ui = object.__new__(ChatUI)
+        ui.cola = queue.Queue()
+        ui.cola.put(("fragmento", "Respuesta"))
+        ui._generacion_cancelada = False
+        ui._texto_respuesta = ""
+        ui._etiqueta_respuesta = Mock()
+        ui._mensajes = [{"role": "assistant", "content": ""}]
+        ui.preferencias = {"scroll_during_thania_response": False}
+        ui._desplazar_al_final = Mock()
+        ui.root = Mock()
+
+        ui.revisar_cola()
+
+        ui._desplazar_al_final.assert_not_called()
+        self.assertEqual(ui._mensajes[0]["content"], "Respuesta")
+
+        ui.ocupado = True
+        ui._actualizar_estado_botones = Mock()
+        ui.entrada = Mock()
+        ui._mostrar_notificaciones_pendientes = Mock()
+        ui.cola.put(("fin", None))
+
+        ui.revisar_cola()
+
+        ui._desplazar_al_final.assert_called_once_with()
+
+    def test_chat_mousewheel_accumulates_small_deltas(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.canvas = Mock()
+        ui.canvas.winfo_exists.return_value = True
+        ui.barra_desplazamiento = Mock()
+        ui._rueda_pendiente = 0
+        event = Mock(widget=ui.canvas, delta=60)
+
+        ui._rueda_del_ratón(event)
+        ui.canvas.yview_scroll.assert_not_called()
+
+        ui._rueda_del_ratón(event)
+
+        ui.canvas.yview_scroll.assert_called_once_with(-3, "units")
+
+    def test_chat_mousewheel_handles_linux_direction_and_ignores_other_areas(
+        self,
+    ) -> None:
+        ui = object.__new__(ChatUI)
+        ui.canvas = Mock()
+        ui.canvas.winfo_exists.return_value = True
+        ui.barra_desplazamiento = Mock()
+        ui._rueda_pendiente = 0
+
+        ui._rueda_del_ratón(
+            Mock(widget=SimpleNamespace(master=None), num=4, delta=0)
+        )
+        ui.canvas.yview_scroll.assert_not_called()
+
+        ui._rueda_del_ratón(
+            Mock(widget=ui.barra_desplazamiento, num=5, delta=0)
+        )
+
+        ui.canvas.yview_scroll.assert_called_once_with(3, "units")
+
+    def test_mousewheel_scrolls_main_chat_and_custom_color_panel(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.canvas = Mock()
+        ui.canvas.winfo_exists.return_value = True
+        ui.barra_desplazamiento = Mock()
+        ui.principal = object()
+        ui._canvas_colores = Mock()
+        ui._canvas_colores.winfo_exists.return_value = True
+        ui._barra_colores = Mock()
+        ui._rueda_pendiente = 0
+        ui._rueda_colores_pendiente = 0
+
+        ui._rueda_del_ratón(
+            Mock(
+                widget=SimpleNamespace(master=ui.principal),
+                delta=-120,
+            )
+        )
+        ui._rueda_del_ratón(
+            Mock(widget=SimpleNamespace(master=ui._canvas_colores), delta=120)
+        )
+
+        ui.canvas.yview_scroll.assert_called_once_with(3, "units")
+        ui._canvas_colores.yview_scroll.assert_called_once_with(
+            -3, "units"
+        )
+
     def test_async_notifications_wait_until_current_response_finishes(
         self,
     ) -> None:
@@ -277,13 +1059,13 @@ class InterfaceSettingsTests(unittest.TestCase):
         ui._actualizar_estado_botones = Mock()
         ui._agregar_mensaje = Mock()
 
-        ui.mostrar_notificacion("Resultados de YouTube abiertos.")
+        ui.mostrar_notificacion("Reproductor abierto.")
         ui.revisar_cola()
 
         ui._agregar_mensaje.assert_not_called()
         self.assertEqual(
             ui._notificaciones_pendientes,
-            ["Resultados de YouTube abiertos."],
+            ["Reproductor abierto."],
         )
 
         ui.cola.put(("fin", None))
@@ -291,36 +1073,13 @@ class InterfaceSettingsTests(unittest.TestCase):
 
         ui._agregar_mensaje.assert_called_once_with(
             "assistant",
-            "Resultados de YouTube abiertos.",
+            "Reproductor abierto.",
         )
         self.assertEqual(ui._notificaciones_pendientes, [])
-
-    def test_youtube_settings_button_opens_the_key_dialog(self) -> None:
-        ui = object.__new__(ChatUI)
-        ui.root = Mock()
-        ui._dialogo_youtube = None
-        ui.save_youtube_api_key = Mock()
-        ui.youtube_api_key_is_configured = Mock(return_value=False)
-        ui.tema = Theme(default_settings())
-        ui.preferencias = default_settings()
-        with patch("modules.interface.chat_ui.YouTubeSettingsDialog") as dialog:
-            ui.mostrar_ajustes_youtube()
-
-        dialog.assert_called_once_with(
-            ui.root,
-            ui.save_youtube_api_key,
-            ui.youtube_api_key_is_configured,
-            ui._cerrar_ajustes_youtube,
-            ui.tema.colors,
-            ui.preferencias["font_family"],
-            ui.preferencias["font_scale"],
-            ui.preferencias["font_style"],
-        )
 
     def test_reopening_settings_windows_brings_them_to_front(self) -> None:
         for attribute, method in (
             ("_dialogo_modelos", "mostrar_ajustes_modelos"),
-            ("_dialogo_youtube", "mostrar_ajustes_youtube"),
             ("_ventana_ajustes", "mostrar_ajustes"),
         ):
             with self.subTest(window=attribute):
@@ -337,195 +1096,259 @@ class InterfaceSettingsTests(unittest.TestCase):
                 window.lift.assert_called_once_with()
                 window.focus_force.assert_called_once_with()
 
-    def test_missing_youtube_key_opens_the_guide_and_reports_steps(self) -> None:
+    def test_music_control_button_uses_the_chat_router(self) -> None:
         ui = object.__new__(ChatUI)
-        ui.youtube_api_key_is_configured = Mock(return_value=False)
-        ui.mostrar_ajustes_youtube = Mock()
-        ui.open_youtube_search = Mock()
+        ui.al_enviar = Mock()
         ui.mostrar_notificacion = Mock()
 
-        ui._buscar_ultima_cancion_youtube()
+        ui._enviar_comando_musica("/pause")
 
-        ui.mostrar_ajustes_youtube.assert_called_once_with()
-        ui.open_youtube_search.assert_not_called()
-        ui.mostrar_notificacion.assert_called_once_with(YOUTUBE_API_KEY_GUIDE)
+        ui.al_enviar.assert_called_once_with(
+            "/pause",
+            ui.mostrar_notificacion,
+        )
 
-    def test_youtube_guide_request_opens_dialog_from_ui_queue(self) -> None:
+    def test_music_settings_dialog_opens_with_router_and_current_theme(self) -> None:
         ui = object.__new__(ChatUI)
-        ui.cola = queue.Queue()
+        ui._dialogo_ajustes_musica = None
         ui.root = Mock()
-        ui.ocupado = False
-        ui._generacion_cancelada = False
-        ui.mostrar_ajustes_youtube = Mock()
-
-        ui.solicitar_guia_youtube()
-        ui.revisar_cola()
-
-        ui.mostrar_ajustes_youtube.assert_called_once_with()
-        ui.root.after.assert_called_once_with(40, ui.revisar_cola)
-
-    def test_search_youtube_button_uses_the_last_chat_song(self) -> None:
-        ui = object.__new__(ChatUI)
-        ui.youtube_api_key_is_configured = Mock(return_value=True)
-        ui.open_youtube_search = Mock(
-            return_value="Abriendo resultados de YouTube…"
-        )
-        ui.mostrar_notificacion = Mock()
-
-        ui._buscar_ultima_cancion_youtube()
-
-        ui.open_youtube_search.assert_called_once_with()
-        ui.mostrar_notificacion.assert_called_once_with(
-            "Abriendo resultados de YouTube…"
-        )
-
-    def test_open_youtube_dialog_tracks_current_theme_and_fonts(self) -> None:
-        ui = object.__new__(ChatUI)
-        ui._dialogo_youtube = Mock()
-        ui._dialogo_youtube.window.winfo_exists.return_value = True
         ui.tema = Theme(default_settings())
         ui.preferencias = default_settings()
+        ui.music_state_provider = Mock()
+        ui.music_volume_setter = Mock()
+        ui.music_settings_provider = Mock()
+        ui.music_settings_setter = Mock()
+        ui.mostrar_reproductor_musica = Mock()
 
-        ui._actualizar_tema_dialogo_youtube()
+        with patch(
+            "modules.interface.music_settings_dialog.MusicSettingsDialog"
+        ) as dialog_class:
+            ui.mostrar_ajustes_musica()
 
-        ui._dialogo_youtube.apply_theme.assert_called_once_with(
+        dialog_class.assert_called_once_with(
+            ui.root,
+            get_state=ui.music_state_provider,
+            execute_command=ui._enviar_comando_musica_ajustes,
+            set_volume=ui.music_volume_setter,
+            get_settings=ui.music_settings_provider,
+            save_settings=ui.music_settings_setter,
+            open_player=ui.mostrar_reproductor_musica,
+            colors=ui.tema.colors,
+            font_family=ui.preferencias["font_family"],
+            font_scale=ui.preferencias["font_scale"],
+            font_style=ui.preferencias["font_style"],
+            on_close=ui._cerrar_ajustes_musica,
+        )
+
+    def test_reopening_music_settings_focuses_the_existing_dialog(self) -> None:
+        ui = object.__new__(ChatUI)
+        window = Mock()
+        window.winfo_exists.return_value = True
+        dialog = Mock(window=window)
+        ui._dialogo_ajustes_musica = dialog
+
+        ui.mostrar_ajustes_musica()
+
+        window.lift.assert_called_once_with()
+        window.focus_force.assert_called_once_with()
+
+    def test_music_settings_command_errors_are_reported(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.al_enviar = Mock(side_effect=RuntimeError("not initialized"))
+        ui.mostrar_notificacion = Mock()
+        report = Mock()
+
+        self.assertIsNone(
+            ui._enviar_comando_musica_ajustes("/pause", report)
+        )
+
+        message = "No pude controlar la música: not initialized"
+        report.assert_called_once_with(message)
+        ui.mostrar_notificacion.assert_called_once_with(message)
+
+    def test_closing_chat_closes_both_music_windows(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui._dialogo_musica = Mock()
+        ui._dialogo_ajustes_musica = Mock()
+
+        ui._cerrar_ventana_reproductor()
+
+        ui._dialogo_musica.close.assert_called_once_with()
+        ui._dialogo_ajustes_musica.close.assert_called_once_with()
+
+    def test_music_settings_theme_updates_when_chat_theme_changes(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.preferencias = default_settings()
+        ui._dialogo_musica = None
+        ui._dialogo_ajustes_musica = Mock()
+        ui._aplicar_estilos_color = Mock()
+        ui._aplicar_fuentes = Mock()
+        ui._actualizar_estilo_ttk = Mock()
+        ui._actualizar_menus_ajustes = Mock()
+        ui._tema_aplicado = False
+
+        ui.apply_theme()
+
+        ui._dialogo_ajustes_musica.apply_theme.assert_called_once_with(
             ui.tema.colors,
-            ui.preferencias["font_family"],
-            ui.preferencias["font_scale"],
-            ui.preferencias["font_style"],
+            font_family=ui.preferencias["font_family"],
+            font_scale=ui.preferencias["font_scale"],
+            font_style=ui.preferencias["font_style"],
         )
 
-    def test_youtube_dialog_applies_thania_palette_and_typography(self) -> None:
-        dialog = object.__new__(YouTubeSettingsDialog)
-        dialog.window = Mock()
-        dialog.container = Mock()
-        dialog.footer = Mock()
-        dialog.cloud_links = Mock()
-        dialog.title_label = Mock()
-        dialog.description_label = Mock()
-        dialog.guide_label = Mock()
-        dialog.key_label = Mock()
-        dialog.status_label = Mock()
-        dialog.api_library_button = Mock()
-        dialog.credentials_button = Mock()
-        dialog.clear_button = Mock()
-        dialog.save_button = Mock()
-        dialog.close_button = Mock()
-        dialog._status_color = "muted"
-        dialog._font_specs = (
-            (dialog.title_label, 17, "bold"),
-            (dialog.guide_label, 9, "normal"),
-            (dialog.api_library_button, 9, "normal"),
-        )
-        settings = default_settings()
-        settings["colors"] = PALETTES["Oscura"]
-        colors = Theme(settings).colors
-        style = Mock()
+    def test_music_settings_builds_supported_playlist_commands(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._playlist_entry = Mock()
+        dialog._playlist_entry.get.return_value = "Favoritas"
+        dialog._playlist_query = Mock()
+        dialog._playlist_query.get.return_value = "Salsa clásica"
+        dialog._send_command = Mock()
 
-        with patch(
-            "modules.interface.youtube_settings_dialog.ttk.Style",
-            return_value=style,
-        ):
-            dialog.apply_theme(colors, "Arial", 1.2, "Negrita")
+        dialog._playlist_action("add")
+        dialog._playlist_action("play")
 
-        dialog.window.configure.assert_called_once_with(bg=colors["background"])
-        dialog.title_label.configure.assert_any_call(
-            bg=colors["background"], fg=colors["text"]
-        )
-        dialog.title_label.configure.assert_any_call(
-            font=("Arial", 20, "bold", "roman")
-        )
-        dialog.guide_label.configure.assert_any_call(
-            font=("Arial", 11, "bold", "roman")
-        )
         self.assertEqual(
-            dialog.api_library_button.configure.call_args_list[0].kwargs["bg"],
-            colors["surface_alt"],
-        )
-        style.configure.assert_called_once_with(
-            "Thania.YouTube.TEntry",
-            fieldbackground=colors["surface"],
-            foreground=colors["text"],
+            [call.args[0] for call in dialog._send_command.call_args_list],
+            [
+                "/playlist add Favoritas -- Salsa clásica",
+                "/playlist play Favoritas",
+            ],
         )
 
-    def test_youtube_guide_opens_google_cloud_api_library(self) -> None:
-        dialog = object.__new__(YouTubeSettingsDialog)
-        dialog._set_status = Mock()
+    def test_music_settings_supports_track_and_artist_searches(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._search_entry = Mock()
+        dialog._search_entry.get.return_value = "Shakira"
+        dialog._search_type = Mock()
+        dialog._send_command = Mock()
+
+        dialog._search_type.get.return_value = "Artista"
+        dialog._play_search()
+        dialog._search_type.get.return_value = "Canción o búsqueda"
+        dialog._search_entry.get.return_value = "Hips Don't Lie"
+        dialog._play_search()
+
+        self.assertEqual(
+            [call.args[0] for call in dialog._send_command.call_args_list],
+            ["/artist Shakira", "/play Hips Don't Lie"],
+        )
+
+    def test_music_player_opens_with_router_state_and_volume_callbacks(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui._dialogo_musica = None
+        ui.root = Mock()
+        ui.tema = Theme(default_settings())
+        ui.preferencias = default_settings()
+        ui.music_state_provider = Mock()
+        ui.music_volume_setter = Mock()
+        ui.music_seek_setter = Mock()
+
         with patch(
-            "modules.interface.youtube_settings_dialog.webbrowser.open",
-            return_value=True,
-        ) as open_browser:
-            dialog.open_api_library()
+            "modules.interface.music_player_dialog.MusicPlayerDialog"
+        ) as dialog_class:
+            ui.mostrar_reproductor_musica()
 
-        open_browser.assert_called_once_with(YOUTUBE_API_LIBRARY_URL, new=2)
-        dialog._set_status.assert_called_once_with(
-            "Google Cloud se abrió en el navegador.",
-            "success",
+        dialog_class.assert_called_once_with(
+            ui.root,
+            get_state=ui.music_state_provider,
+            send_command=ui._enviar_comando_musica,
+            set_volume=ui._ajustar_volumen_musica,
+            seek_to=ui._buscar_posicion_musica,
+            colors=ui.tema.colors,
+            on_close=ui._cerrar_reproductor_musica,
+            font_family=ui.preferencias["font_family"],
+            font_scale=ui.preferencias["font_scale"],
+            font_style=ui.preferencias["font_style"],
+            corner_scale=ui.preferencias["music_player_corner_scale"],
+            always_on_top=ui.preferencias["music_player_always_on_top"],
+            position=None,
+            on_position_change=ui._guardar_posicion_reproductor_musica,
         )
 
-    def test_youtube_guide_reports_when_browser_does_not_open(self) -> None:
-        dialog = object.__new__(YouTubeSettingsDialog)
-        dialog._set_status = Mock()
-        with patch(
-            "modules.interface.youtube_settings_dialog.webbrowser.open",
-            return_value=False,
-        ):
-            dialog.open_credentials()
+    def test_music_player_corner_setting_applies_and_schedules_save(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.preferencias = {"music_player_corner_scale": 2}
+        ui._dialogo_musica = Mock()
+        ui._texto_radio_musica = Mock()
+        ui._programar_guardado = Mock()
 
-        dialog._set_status.assert_called_once_with(
-            "No se pudo abrir el navegador. Copia la dirección desde "
-            "la guía y ábrela manualmente.",
-            "error",
+        ui._cambiar_radio_reproductor_musica("1")
+
+        self.assertEqual(ui.preferencias["music_player_corner_scale"], 1)
+        ui._dialogo_musica.set_corner_scale.assert_called_once_with(1)
+        ui._texto_radio_musica.configure.assert_called_once_with(
+            text="Redondeo pequeño"
         )
+        ui._programar_guardado.assert_called_once_with()
 
-    def test_youtube_dialog_saves_key_and_clears_the_entry(self) -> None:
-        dialog = object.__new__(YouTubeSettingsDialog)
-        dialog.api_key = Mock()
-        dialog.api_key.get.return_value = "secret-key"
-        dialog.save_api_key = Mock()
-        dialog.window = Mock()
-        dialog.status = Mock()
+    def test_music_player_always_on_top_setting_applies_and_saves(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.preferencias = {"music_player_always_on_top": True}
+        ui._variable_reproductor_siempre_encima = Mock()
+        ui._variable_reproductor_siempre_encima.get.return_value = False
+        ui._dialogo_musica = Mock()
+        ui._programar_guardado = Mock()
 
-        dialog.save_key()
+        ui._cambiar_reproductor_siempre_encima()
 
-        dialog.save_api_key.assert_called_once_with("secret-key")
-        dialog.api_key.set.assert_called_once_with("")
-        self.assertNotIn(
-            "secret-key",
-            dialog.status.set.call_args.args[0],
+        self.assertFalse(ui.preferencias["music_player_always_on_top"])
+        ui._dialogo_musica.set_always_on_top.assert_called_once_with(False)
+        ui._programar_guardado.assert_called_once_with()
+
+    def test_player_hide_command_hides_without_closing(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui._dialogo_musica = Mock()
+        ui.mostrar_notificacion = Mock()
+
+        self.assertTrue(ui._manejar_comando_reproductor(" /PLAYER   HIDE "))
+
+        ui._dialogo_musica.hide.assert_called_once_with()
+        ui._dialogo_musica.close.assert_not_called()
+        ui.mostrar_notificacion.assert_called_once()
+        self.assertFalse(ui._manejar_comando_reproductor("/player show"))
+
+    def test_player_hide_command_does_not_start_ai_generation(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui._cerrando = False
+        ui._iniciando = False
+        ui.ocupado = False
+        ui._placeholder_activo = False
+        ui.entrada = Mock()
+        ui.entrada.get.return_value = "/player hide"
+        ui.tema = SimpleNamespace(colors={"text": "#" + "000000"})
+        ui._manejar_comando_reproductor = Mock(return_value=True)
+
+        ui.enviar()
+
+        ui._manejar_comando_reproductor.assert_called_once_with(
+            "/player hide"
         )
+        ui.entrada.delete.assert_called_once_with("1.0", "end")
+        self.assertFalse(hasattr(ui, "_worker"))
 
-    def test_youtube_dialog_reports_persistence_errors(self) -> None:
-        dialog = object.__new__(YouTubeSettingsDialog)
-        dialog.api_key = Mock()
-        dialog.api_key.get.return_value = "secret-key"
-        dialog.save_api_key = Mock(side_effect=OSError("read-only"))
-        dialog.window = Mock()
-        dialog.status = Mock()
-        with patch(
-            "modules.interface.youtube_settings_dialog.messagebox.showerror"
-        ) as showerror:
-            dialog.save_key()
+    def test_music_player_position_callback_persists_coordinates(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.preferencias = {"music_player_position": None}
+        ui._programar_guardado = Mock()
 
-        showerror.assert_called_once()
-        dialog.api_key.set.assert_not_called()
+        ui._guardar_posicion_reproductor_musica((310, 420))
 
-    def test_youtube_dialog_clears_key_after_confirmation(self) -> None:
-        dialog = object.__new__(YouTubeSettingsDialog)
-        dialog.api_key = Mock()
-        dialog.api_key_is_configured = Mock(return_value=True)
-        dialog.save_api_key = Mock()
-        dialog.window = Mock()
-        dialog.status = Mock()
-        with patch(
-            "modules.interface.youtube_settings_dialog.messagebox.askyesno",
-            return_value=True,
-        ):
-            dialog.clear_key()
+        self.assertEqual(
+            ui.preferencias["music_player_position"],
+            {"x": 310, "y": 420},
+        )
+        ui._programar_guardado.assert_called_once_with()
 
-        dialog.save_api_key.assert_called_once_with(None)
-        dialog.api_key.set.assert_called_once_with("")
-        self.assertIn("borrada", dialog.status.set.call_args.args[0])
+    def test_music_control_reports_router_errors(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.al_enviar = Mock(side_effect=RuntimeError("not initialized"))
+        ui.mostrar_notificacion = Mock()
+
+        ui._enviar_comando_musica("/stop")
+
+        ui.mostrar_notificacion.assert_called_once_with(
+            "No pude controlar la música: not initialized"
+        )
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 ollama
+Pillow>=9.1
 requests
-pywebview
-python-dotenv
+yt-dlp
+python-vlc

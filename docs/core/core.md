@@ -6,14 +6,19 @@ interactúan solo con esta clase.
 
 ## API pública
 
-- `Core()`: crea un coordinador vacío.
+- `Core(idle_timeout=120)`: crea un coordinador vacío y define los segundos
+  sin solicitudes antes de descargar un módulo.
 - `register_module(module)`: registra un módulo antes del inicio. Si se llama
   mientras está iniciado, lanza `RuntimeError`; el registro valida el
   identificador, la interfaz requerida y los duplicados.
+- `register_module_factory(module_id, factory)`: registra una fábrica; el
+  módulo se crea en el primer despacho hacia ese identificador.
 - `register_route(module_id, router)`: registra una ruta hacia un módulo que
-  ya existe. También está prohibido mientras el Core está iniciado.
-- `start()`: inicia los módulos registrados en orden de registro.
+  ya está registrado (como instancia o fábrica). También está prohibido
+  mientras el Core está iniciado.
+- `start()`: activa el coordinador, sin iniciar los módulos registrados.
 - `dispatch(module_id, request, emit=None)`: envía una solicitud a un módulo.
+  Inicia el módulo bajo demanda y lo descarga tras el tiempo de inactividad.
 - `dispatch_routed(default_module_id, request, emit=None)`: aplica las rutas
   en orden de registro; usa el módulo predeterminado si ninguna devuelve una
   solicitud.
@@ -22,16 +27,17 @@ que una llamada posterior pueda reintentar su cierre.
 
 ## Orden de uso y ciclo de vida
 
-El flujo requerido es registrar módulos y rutas, llamar a `start` y solo
-entonces despachar. `start` no se puede invocar dos veces sin un `stop`
-intermedio: el segundo inicio lanza `RuntimeError`. Después de `stop`, se puede
-iniciar el Core de nuevo; también se pueden registrar módulos y rutas mientras
-está detenido.
+El flujo requerido es registrar módulos/fábricas y rutas, llamar a `start` y
+después despachar. `start` no se puede invocar dos veces sin un `stop`
+intermedio: el segundo inicio lanza `RuntimeError`. El primer despacho inicia
+el módulo destino; solicitudes simultáneas evitan que se descargue hasta que
+todas terminen. Tras `idle_timeout` segundos sin solicitudes, el Core lo
+detiene, salvo que el módulo exponga `is_busy()` y reporte trabajo en segundo
+plano. Después de `stop`, se puede iniciar el Core de nuevo.
 
-Si falla el inicio de un módulo, `start` propaga el error original tras intentar
-detener los que ya habían iniciado. Si también falla esa limpieza, se lanza un
-`ExceptionGroup` con ambos errores. En Python anterior a 3.11,
-`ExceptionGroup` no está disponible.
+Si falla el inicio de un módulo, el despacho propaga el error y el módulo no
+queda marcado como iniciado. El módulo debe limpiar los recursos parciales
+antes de propagarlo.
 
 `stop` intenta detener todos los módulos iniciados aunque algunos fallen.
 Conserva como activos los módulos cuya detención falló, para que se puedan
@@ -43,7 +49,7 @@ registrar componentes. Tras una detención normal, llamadas adicionales a
 ## Errores visibles al llamador
 
 - `RuntimeError`: registro después del inicio, inicio repetido o despacho antes
-  de que el Core/módulo esté iniciado.
+  de iniciar el Core.
 - `KeyError`: módulo destino inexistente.
 - `TypeError`: una solicitud no es `ModuleRequest`, una ruta devuelve algo
   distinto de `ModuleRequest`/`None`, un módulo emite algo distinto de
@@ -53,16 +59,22 @@ registrar componentes. Tras una detención normal, llamadas adicionales a
   permanecen activos para permitir reintentar `stop`.
 - Excepciones del módulo, enrutador o consumidor de eventos: se propagan sin
   convertirse en una respuesta exitosa.
-- `ExceptionGroup`: errores de detención, o combinación de fallo de inicio y
-  fallo de limpieza.
+- `ExceptionGroup`: errores de detención; los módulos también pueden agrupar
+  fallos propios durante su inicio o limpieza.
 
 Los mensajes de diagnóstico del Core se escriben en la salida estándar.
 
 ## Concurrencia
 
-La fachada no ofrece seguridad entre hilos ni garantiza exclusión mutua entre
-despachos. Las operaciones y callbacks son síncronos; la aplicación debe
-controlar el acceso concurrente si comparte un Core o un módulo entre hilos.
+El Core sincroniza el inicio, el conteo de solicitudes y las descargas; no
+serializa los métodos `handle` de un módulo. Las operaciones y callbacks son
+síncronos, por lo que la aplicación y cada módulo deben controlar el acceso
+concurrente a su propio estado.
+
+El Core no conoce Tkinter ni gestiona ventanas. La capa de aplicación conserva
+ese límite y la interfaz debe mantener las operaciones de widgets en su hilo
+principal; el trabajo que pueda bloquearse se ejecuta en trabajadores y sus
+resultados se devuelven a la interfaz mediante una cola o callback apropiado.
 
 Consulta [los contratos](contracts.md), [el despacho](dispatcher.md),
 [el ciclo de vida](lifecycle.md) y [el registro](registry.md) para el detalle

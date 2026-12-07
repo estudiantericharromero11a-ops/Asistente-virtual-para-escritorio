@@ -24,12 +24,13 @@ class JobModule:
         enabled: bool = True,
         classifier: JobClassifier | None = None,
         model_preferences: ModelPreferences | None = None,
+        cancel_event: Event | None = None,
     ) -> None:
         self._database = database or JobDatabase()
         self._service = JobSearchService(self._database, classifier=classifier)
         self._model_preferences = model_preferences
         self._enabled = enabled
-        self._cancel_event = Event()
+        self._cancel_event = cancel_event or Event()
 
     def start(self) -> None:
         if self._model_preferences is not None:

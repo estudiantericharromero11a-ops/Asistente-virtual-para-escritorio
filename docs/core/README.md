@@ -6,10 +6,12 @@ responsabilidad se divide entre contratos, registro, ciclo de vida y despacho.
 ## Recorrido recomendado
 
 1. Crear una instancia de `Core`.
-2. Registrar todos los módulos con `register_module`.
+2. Registrar módulos con `register_module` o fábricas diferidas con
+   `register_module_factory`.
 3. Registrar las rutas opcionales con `register_route`.
-4. Llamar a `start` y esperar a que finalice correctamente.
-5. Usar `dispatch` o `dispatch_routed`.
+4. Llamar a `start`; esto deja al Core listo sin iniciar módulos.
+5. Usar `dispatch` o `dispatch_routed`; el módulo destino se inicia bajo
+   demanda y se descarga tras el tiempo de inactividad configurado.
 6. Llamar a `stop` al terminar, normalmente desde un bloque `finally`.
 
 No se deben registrar módulos ni rutas mientras el Core está iniciado. Los
@@ -69,11 +71,10 @@ para mantenerlo breve.
 ## Concurrencia y callbacks
 
 La API es síncrona: `start`, `handle`, `stop`, los enrutadores y los callbacks
-de eventos se ejecutan en el hilo que realiza la llamada. El Core no crea
-tareas ni hilos, no usa bloqueos y no garantiza seguridad entre hilos. Si varias
-llamadas concurrentes acceden al mismo Core o módulo, la aplicación y cada
-módulo deben gestionar la sincronización necesaria. No se debe asumir que
-`handle` se serializa frente a otras llamadas.
+de eventos se ejecutan en el hilo que realiza la llamada. Core usa temporizadores
+para descargar módulos inactivos y bloqueos para coordinar transiciones; no
+serializa llamadas simultáneas a `handle`. Cada módulo debe sincronizar su
+propio estado cuando se use desde varios hilos.
 
 Los eventos emitidos durante `handle` se entregan inmediatamente al callback
 `emit`. Si no se proporciona callback, se cuentan pero no se entregan a ningún

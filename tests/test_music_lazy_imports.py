@@ -7,15 +7,13 @@ from pathlib import Path
 
 
 class MusicLazyImportTests(unittest.TestCase):
-    def test_controller_and_command_package_do_not_load_implementations(self) -> None:
+    def test_controller_and_command_package_do_not_load_optional_players(self) -> None:
         script = """
 import sys
 
 import modules.music_module.music_controller
-assert "modules.music_module.youtube_player.player" not in sys.modules
-
-import modules.music_module.youtube_player
-assert "modules.music_module.youtube_player.player" not in sys.modules
+assert "yt_dlp" not in sys.modules
+assert "vlc" not in sys.modules
 
 import modules.music_module.music_commands
 assert "modules.music_module.music_commands.parser" not in sys.modules

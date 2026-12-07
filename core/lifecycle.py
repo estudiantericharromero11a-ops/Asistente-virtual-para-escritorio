@@ -1,81 +1,214 @@
-"""Gestión del inicio y cierre de los módulos registrados."""
+"""Gestión de activación diferida e inactividad de los módulos."""
 
-from core.registry import ModuleRegistry
+import threading
+
 from core.process_log import log_process
+from core.registry import ModuleRegistry
 
 
 class ModuleLifecycle:
-    """Inicia y detiene módulos en orden seguro."""
+    """Activa módulos al despachar y los descarga tras un periodo inactivo."""
 
-    def __init__(self, registry: ModuleRegistry) -> None:
+    def __init__(
+        self,
+        registry: ModuleRegistry,
+        *,
+        idle_timeout: float = 120,
+    ) -> None:
+        if idle_timeout <= 0:
+            raise ValueError("El tiempo de inactividad debe ser positivo")
         self._registry = registry
+        self._idle_timeout = idle_timeout
         self._started_modules: list[str] = []
+        self._in_flight: dict[str, int] = {}
+        self._idle_timers: dict[str, threading.Timer] = {}
+        self._idle_generations: dict[str, int] = {}
+        self._lock = threading.RLock()
         self._running = False
 
     @property
     def running(self) -> bool:
-        """Indica si el coordinador está activo."""
-        return self._running
+        """Indica si el coordinador acepta solicitudes."""
+        with self._lock:
+            return self._running
 
     def is_started(self, module_id: str) -> bool:
-        """Indica si el módulo terminó correctamente su inicialización."""
-        return module_id in self._started_modules
+        """Indica si el módulo tiene sus recursos activos."""
+        with self._lock:
+            return module_id in self._started_modules
 
     def start(self) -> None:
-        """Inicia todos los módulos y limpia los ya iniciados si alguno falla."""
-        if self._running:
-            raise RuntimeError("El Core ya está iniciado")
+        """Activa el coordinador sin iniciar módulos todavía."""
+        with self._lock:
+            if self._running:
+                raise RuntimeError("El Core ya está iniciado")
+            self._running = True
+        log_process(
+            "core.lifecycle",
+            "Core listo; los módulos se iniciarán bajo demanda",
+            status="OK",
+        )
 
-        self._running = True
-        try:
-            for module_id, module in self._registry.modules():
+    def acquire(self, module_id: str) -> None:
+        """Inicia el módulo si hace falta y registra una solicitud en curso."""
+        with self._lock:
+            if not self._running:
+                raise RuntimeError("El Core no está iniciado")
+            self._cancel_idle_timer(module_id)
+            if module_id not in self._started_modules:
+                module = self._registry.get_module(module_id)
                 log_process(
-                    "core.lifecycle", f"Iniciando módulo: {module_id}", status="RUN"
+                    "core.lifecycle",
+                    f"Iniciando módulo bajo demanda: {module_id}",
+                    status="RUN",
                 )
-                module.start()
+                try:
+                    module.start()
+                except Exception as error:
+                    log_process(
+                        "core.lifecycle",
+                        f"Falló el inicio de '{module_id}': "
+                        f"{type(error).__name__}: {error}",
+                        status="ERROR",
+                    )
+                    raise
                 self._started_modules.append(module_id)
                 log_process(
-                    "core.lifecycle", f"Módulo iniciado: {module_id}", status="OK"
+                    "core.lifecycle",
+                    f"Módulo iniciado: {module_id}",
+                    status="OK",
                 )
-        except Exception as start_error:
-            log_process(
-                "core.lifecycle",
-                f"Falló el inicio de un módulo: {type(start_error).__name__}",
-                status="ERROR",
+            self._in_flight[module_id] = (
+                self._in_flight.get(module_id, 0) + 1
             )
-            try:
-                self.stop()
-            except Exception as stop_error:
-                raise ExceptionGroup(
-                    "Fallaron el inicio y la limpieza de los módulos",
-                    [start_error, stop_error],
-                )
-            raise
 
-    def stop(self) -> None:
-        """Detiene módulos en orden inverso y conserva los fallidos para reintento."""
-        errores: list[Exception] = []
-        fallidos: list[str] = []
-        for module_id in reversed(self._started_modules):
-            log_process(
-                "core.lifecycle", f"Deteniendo módulo: {module_id}", status="RUN"
-            )
+    def release(self, module_id: str) -> None:
+        """Programa la descarga cuando termina la última solicitud activa."""
+        with self._lock:
+            active_requests = self._in_flight.get(module_id, 0)
+            if active_requests < 1:
+                raise RuntimeError(
+                    f"El módulo '{module_id}' no tiene solicitudes activas"
+                )
+            if active_requests == 1:
+                del self._in_flight[module_id]
+                if self._running:
+                    self._schedule_idle_stop(module_id)
+                return
+            self._in_flight[module_id] = active_requests - 1
+
+    def _schedule_idle_stop(self, module_id: str) -> None:
+        self._cancel_idle_timer(module_id)
+        generation = self._idle_generations.get(module_id, 0) + 1
+        self._idle_generations[module_id] = generation
+        timer = threading.Timer(
+            self._idle_timeout,
+            self._stop_if_idle,
+            args=(module_id, generation),
+        )
+        timer.daemon = True
+        self._idle_timers[module_id] = timer
+        timer.start()
+
+    def _cancel_idle_timer(self, module_id: str) -> None:
+        self._idle_generations[module_id] = (
+            self._idle_generations.get(module_id, 0) + 1
+        )
+        timer = self._idle_timers.pop(module_id, None)
+        if timer is not None:
+            timer.cancel()
+
+    def _stop_if_idle(self, module_id: str, generation: int) -> None:
+        with self._lock:
+            if self._idle_generations.get(module_id) != generation:
+                return
+            self._idle_timers.pop(module_id, None)
+            if (
+                not self._running
+                or module_id not in self._started_modules
+                or self._in_flight.get(module_id, 0) > 0
+            ):
+                return
+
+            module = self._registry.get_module(module_id)
+            busy_check = getattr(module, "is_busy", None)
+            if callable(busy_check):
+                try:
+                    if busy_check():
+                        log_process(
+                            "core.lifecycle",
+                            f"Se mantiene '{module_id}' activo por trabajo "
+                            "en segundo plano",
+                            status="RUN",
+                        )
+                        self._schedule_idle_stop(module_id)
+                        return
+                except Exception as error:
+                    log_process(
+                        "core.lifecycle",
+                        f"No se pudo comprobar si '{module_id}' está ocupado: "
+                        f"{type(error).__name__}: {error}",
+                        status="ERROR",
+                    )
+                    self._schedule_idle_stop(module_id)
+                    return
+
             try:
-                self._registry.get_module(module_id).stop()
+                module.stop()
             except Exception as error:
                 log_process(
                     "core.lifecycle",
-                    f"Error al detener '{module_id}': {type(error).__name__}",
+                    f"Falló la descarga de '{module_id}': "
+                    f"{type(error).__name__}: {error}",
                     status="ERROR",
                 )
-                errores.append(error)
-                fallidos.append(module_id)
-            else:
-                log_process(
-                    "core.lifecycle", f"Módulo detenido: {module_id}", status="OK"
-                )
+                self._schedule_idle_stop(module_id)
+                return
 
-        self._started_modules = list(reversed(fallidos))
-        self._running = bool(self._started_modules)
-        if errores:
-            raise ExceptionGroup("Uno o más módulos fallaron al detenerse", errores)
+            self._started_modules.remove(module_id)
+            log_process(
+                "core.lifecycle",
+                f"Módulo descargado por inactividad: {module_id}",
+                status="OK",
+            )
+
+    def stop(self) -> None:
+        """Detiene los módulos activos en orden inverso."""
+        with self._lock:
+            for module_id in tuple(self._idle_timers):
+                self._cancel_idle_timer(module_id)
+            self._running = False
+
+            errores: list[Exception] = []
+            fallidos: list[str] = []
+            for module_id in reversed(self._started_modules):
+                log_process(
+                    "core.lifecycle",
+                    f"Deteniendo módulo: {module_id}",
+                    status="RUN",
+                )
+                try:
+                    self._registry.get_module(module_id).stop()
+                except Exception as error:
+                    log_process(
+                        "core.lifecycle",
+                        f"Error al detener '{module_id}': "
+                        f"{type(error).__name__}: {error}",
+                        status="ERROR",
+                    )
+                    errores.append(error)
+                    fallidos.append(module_id)
+                else:
+                    log_process(
+                        "core.lifecycle",
+                        f"Módulo detenido: {module_id}",
+                        status="OK",
+                    )
+
+            self._started_modules = list(reversed(fallidos))
+            self._running = bool(self._started_modules)
+            if errores:
+                raise ExceptionGroup(
+                    "Uno o más módulos fallaron al detenerse",
+                    errores,
+                )

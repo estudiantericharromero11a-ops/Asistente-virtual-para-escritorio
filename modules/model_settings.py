@@ -5,8 +5,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
-import requests
-
 from core.process_log import log_process
 
 OLLAMA_URL = "http://localhost:11434"
@@ -133,6 +131,8 @@ def save_model_preferences(
 
 def list_local_models() -> tuple[LocalModel, ...]:
     """Consulta los modelos disponibles en el servidor Ollama local."""
+    import requests
+
     try:
         response = requests.get(f"{OLLAMA_URL}/api/tags", timeout=5)
         response.raise_for_status()
@@ -190,6 +190,8 @@ def _validate_model_name(
 
 
 def _fetch_model_capabilities(name: str) -> list[str]:
+    import requests
+
     try:
         response = requests.post(
             f"{OLLAMA_URL}/api/show",

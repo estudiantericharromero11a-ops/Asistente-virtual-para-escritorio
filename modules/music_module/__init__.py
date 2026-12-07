@@ -1,1 +1,1 @@
-"""Búsqueda y reproducción musical mediante YouTube."""
+"""Búsqueda y reproducción musical por streaming."""

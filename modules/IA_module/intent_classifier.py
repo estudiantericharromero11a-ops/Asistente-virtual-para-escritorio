@@ -17,9 +17,8 @@ _CANDIDATO_MEDIA = re.compile(
     r"mete|meter|encola|encolar|cola|cancion|musica|mix|playlist|"
     r"letra|verso|fragmento)\b"
 )
-_ENLACE_YOUTUBE = re.compile(
-    r"(?:https?://)?(?:www\.|m\.|music\.)?"
-    r"(?:youtube\.com|youtu\.be)/[^\s<>]+",
+_ENLACE_MEDIA = re.compile(
+    r"(?:https?://|www\.)?[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[^\s<>]+",
     re.IGNORECASE,
 )
 _ORDEN_ENCOLAR = re.compile(
@@ -69,7 +68,7 @@ _INSTRUCCIONES = (
     "Clasifica solicitudes explícitas de música y controles de reproducción. "
     "Responde solo con el JSON del esquema. Para play_music, identifica el "
     "título en track y el artista o banda en artist; conserva la consulta "
-    "completa en query. Si el usuario pega un enlace de YouTube, conserva el "
+    "completa en query. Si el usuario pega un enlace multimedia, conserva el "
     "enlace completo en query. Si pide buscar una canción por una frase de su "
     "letra, usa la frase literal como query y no inventes título o artista. "
     "Para pedidos por contexto, referencia, género o estado de ánimo, conserva "
@@ -178,7 +177,7 @@ def _detectar_intencion_media(
         La intención musical solicitada, o ``None`` para el chat normal.
     """
     normalizado = _normalizar(texto)
-    enlace = _ENLACE_YOUTUBE.search(texto)
+    enlace = _ENLACE_MEDIA.search(texto)
     if enlace is not None:
         return MediaIntent(
             action="play_music",

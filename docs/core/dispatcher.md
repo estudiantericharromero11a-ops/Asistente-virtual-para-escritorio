@@ -1,17 +1,19 @@
 # `core/dispatcher.py` — despacho y enrutamiento
 
-`ModuleDispatcher` aplica las verificaciones de destino y estado antes de
-llamar al método `handle` del módulo.
+`ModuleDispatcher` valida el destino y solicita al ciclo de vida de Core que
+active el módulo antes de llamar a su método `handle`.
 
 ## Despacho directo: `dispatch`
 
 1. Comprueba que `request` sea `ModuleRequest`; si no, lanza `TypeError`.
 2. Comprueba que `module_id` esté registrado; si no, lanza `KeyError`.
-3. Comprueba que el Core esté iniciado y que el módulo haya completado
-   `start`; si no, lanza `RuntimeError`.
-4. Llama sincrónicamente a `module.handle(request, reenviar_evento)`.
-5. Verifica que el resultado sea `ModuleResponse`; de lo contrario, lanza
+3. Comprueba que el Core esté iniciado; si no, lanza `RuntimeError`.
+4. Inicia el módulo bajo demanda y contabiliza la solicitud en curso.
+5. Llama sincrónicamente a `module.handle(request, reenviar_evento)`.
+6. Verifica que el resultado sea `ModuleResponse`; de lo contrario, lanza
    `TypeError`.
+7. Al terminar, libera la solicitud para que el ciclo de vida pueda programar
+   la descarga por inactividad.
 
 Los errores que ocurren dentro de `handle` (incluidos errores del callback
 `emit`) y el tipo de respuesta incorrecto se registran en la salida estándar y
@@ -35,9 +37,8 @@ iniciado. Recorre las rutas en el orden en que se registraron:
 
 Si ninguna ruta coincide, se despacha la solicitud original al
 `default_module_id`. Una excepción del enrutador se propaga y detiene el
-recorrido. El destino de cada ruta se valida al registrarla como existente,
-pero también debe estar iniciado al despachar; de lo contrario, se lanza
-`RuntimeError`.
+recorrido. El destino de cada ruta se valida al registrarla como existente; el
+despacho lo activa si aún no está iniciado.
 
 Los nombres de módulo son cadenas sensibles a mayúsculas y el componente no
 aplica convenciones ni transforma identificadores, acciones o eventos.
@@ -45,5 +46,6 @@ aplica convenciones ni transforma identificadores, acciones o eventos.
 ## Garantías de ejecución
 
 El despacho, los enrutadores y los callbacks de evento son síncronos y se
-ejecutan en el hilo llamador. No hay cola, tarea asíncrona, bloqueo ni garantía
-de que llamadas concurrentes a `handle` se serialicen.
+ejecutan en el hilo llamador. No hay cola ni tarea asíncrona; las transiciones
+del ciclo de vida están protegidas, pero llamadas concurrentes a `handle` no se
+serializan.

@@ -14,9 +14,9 @@ inmutable con `action`, `query`, `track`, `artist` y, para el volumen, `level`.
 
 La función normaliza el texto para identificar candidatos de búsqueda,
 reproducción o control. Si no encuentra señales, devuelve `None` sin invocar
-Ollama. Los enlaces de YouTube reconocidos se convierten directamente en una
-intención de reproducción y conservan la URL; otras candidatas se envían al
-modelo de clasificación seleccionado en **Modelos de IA**:
+Ollama. Los enlaces multimedia se convierten directamente en una intención de
+reproducción y conservan la URL; otras candidatas se envían al modelo de
+clasificación seleccionado en **Modelos de IA**:
 
 - `intent`: `chat`, `play_music`, `pause_music`, `resume_music`, `stop_music` o
   `set_volume`.
@@ -28,7 +28,7 @@ modelo de clasificación seleccionado en **Modelos de IA**:
 La acción `chat` se convierte en `None`. Las solicitudes de reproducción
 producen `play_music`; los controles producen su acción específica. Las
 frases de letras y pedidos por referencia, género o estado de ánimo se usan
-como texto de búsqueda en YouTube, sin inventar una canción. Las consultas y
+como texto de búsqueda, sin inventar una canción. Las consultas y
 valores se validan antes de devolver `MediaIntent`.
 
 Las preguntas que empiezan por «cómo», «qué» o «cuáles» siguen al chat para
