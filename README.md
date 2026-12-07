@@ -21,12 +21,18 @@ Actualmente disponible:
 - Modelos de conversación, clasificación y embeddings seleccionables desde la
   interfaz entre los modelos instalados localmente en Ollama.
 - Respuestas por streaming en la interfaz.
-- Historial de conversación dentro de la sesión.
+- Contexto de conversación durante la sesión; el historial completo no se
+  conserva al cerrar la aplicación.
 - Personalidad automática y estilos configurables.
 - Ajuste automático de la extensión de las respuestas.
 - Nuevas conversaciones y cancelación de la generación.
 - Copiado del historial al portapapeles.
-- Búsqueda y reproducción de música por streaming con yt-dlp y VLC.
+- Búsqueda y reproducción de música por streaming con yt-dlp y VLC, con cola,
+  controles, perfiles y ajustes musicales.
+- Favoritos, preferencias, feedback e historial musical persistentes y
+  separados por perfil.
+- Importación de playlists como gustos de un perfil sin reproducir ni encolar
+  sus canciones.
 - Recuerdos personales guardados localmente y recuperados por similitud.
 - Arquitectura modular coordinada por un Core central.
 - Registro de actividad y etapas del proceso en consola.
@@ -36,9 +42,9 @@ se envían al chat normal y no inician búsquedas.
 
 Capacidades mostradas en la interfaz pero todavía no implementadas:
 
-- Biblioteca.
+- Biblioteca general de conversaciones.
 - Adjuntar archivos.
-- Configuración de parámetros.
+- Configuración de parámetros de generación del modelo.
 - Documentos y métricas.
 
 > Ollama debe tener disponible el modelo conversacional; la memoria semántica
@@ -93,25 +99,41 @@ o VRAM.
 
 ### Música
 
-THANIA integra un reproductor de escritorio en la interfaz de chat: yt-dlp
-busca el stream y VLC lo reproduce sin descargar la canción a disco. No se
-necesita una clave de API, Google Chrome ni parámetros adicionales. Instala
-VLC Media Player en el equipo y las dependencias Python desde
-`requirements.txt`. Se requiere conexión a Internet.
+THANIA integra la reproducción en la aplicación de escritorio: yt-dlp busca o
+resuelve canciones y VLC reproduce sus streams sin descargar el audio a disco.
+Se necesita conexión a Internet, `yt-dlp`, `python-vlc` y VLC Media Player
+instalado en el equipo; no se necesita una clave de API ni Google Chrome.
 
-También acepta URLs de YouTube y Spotify. Las playlists de YouTube se resuelven
-entrada por entrada; las URLs públicas de Spotify se leen desde su reproductor
-embebido y cada canción se busca en YouTube antes de enviarla a VLC. Por tanto,
-la reproducción usa el audio encontrado por yt-dlp y no reproduce directamente
-el catálogo privado de Spotify.
+Las órdenes reconocidas, como «pon música», «pon salsa» o «reproduce [título]»,
+se procesan en el módulo musical en vez de enviarse al chat general. La mezcla
+personalizada usa los gustos y el historial del perfil activo, evita señales
+negativas y recientes según los ajustes, y puede diversificar artistas. Las
+recopilaciones largas identificadas como mix, medley o compilación se omiten en
+búsquedas normales; para escucharlas hay que pedirlas explícitamente.
 
-Pide canciones en el chat o usa `/play canción`, `/queue canción`, `/queue`,
-`/pause`, `/resume`, `/skip` y `/stop`. Los controles rápidos también están en
-**Ajustes de interfaz**. Abre **Reproductor de música** desde la barra lateral
-para ver la canción actual, el progreso y ajustar el volumen. El botón
-**Cola de música** muestra los temas pendientes. Consulta la
-[guía del módulo de música](docs/modules/music_module/README.md) para más
-detalles.
+Desde la barra lateral puedes abrir **Cola de música** y **Reproductor de
+música**. El reproductor compacto ofrece controles, progreso, volumen,
+favorito y perfil activo. En **Ajustes de interfaz**, el botón **Abrir
+configuración de música** abre el panel musical, donde puedes configurar la
+mezcla, la diversidad de artistas, el feedback, las sesiones y otras reglas;
+también incluye controles de reproducción, cola e historial, perfiles y
+biblioteca musical.
+
+Los perfiles musicales son locales y separados: cada uno tiene sus propios
+favoritos, preferencias, feedback, bloqueos e historial. El historial conserva
+hasta 100 canciones por perfil. Puedes importar una playlist de YouTube como
+favoritos de cualquier perfil existente; esto guarda sus metadatos y no
+reproduce ni agrega canciones a la cola. También puedes consultar las canciones
+guardadas de un perfil sin activarlo. La canción actual, su posición, la cola y
+el modo de reproducción se guardan al cerrar; el audio no se inicia
+automáticamente al abrir la aplicación, y la sesión se restaura al pedir música.
+
+Se aceptan URLs públicas de YouTube y Spotify. Las playlists de YouTube se
+pueden importar como playlists locales o como gustos de un perfil. Para Spotify
+se leen metadatos públicos y cada título se resuelve como búsqueda de YouTube;
+no se reproduce directamente el catálogo protegido de Spotify. Consulta la
+[guía del módulo de música](docs/modules/music_module/README.md) para los
+comandos, las reglas y las limitaciones detalladas.
 
 ### Arquitectura modular
 
@@ -143,10 +165,8 @@ al cerrar THANIA, solo se detiene el servidor si lo inició la aplicación.
 - Python
 - Tkinter
 - yt-dlp y python-vlc para la reproducción musical
-- Ollama
 - Ollama con modelos locales seleccionables desde la interfaz
 - Modelo de embeddings local (memoria semántica, opcional)
-- `ollama` para integración con el servidor local
 - `requests` para comprobar el servidor local
 
 ## Requisitos
@@ -248,11 +268,11 @@ modules/
   memory_module/
     recuerdos explícitos y recuperación semántica local
   job_module/
-    búsqueda laboral, perfil y análisis de ofertas
+    código de búsqueda laboral conservado, pero desactivado en la aplicación
   music_module/
-    búsqueda y reproducción por streaming mediante yt-dlp y VLC
+    reproductor, perfiles, biblioteca persistente, recomendaciones y sesiones
   interface/
-    interfaz gráfica con Tkinter
+    chat Tkinter, reproductor compacto y ventanas de ajustes
   model_settings.py
     preferencias locales de modelos Ollama por función
 
@@ -283,14 +303,20 @@ La documentación técnica se encuentra en [`docs/README.md`](docs/README.md):
 - La API de Ollama debe estar disponible en `http://localhost:11434`.
 - El arranque puede tardar mientras Ollama carga el modelo de conversación
   seleccionado.
-- La clasificación multimedia depende de otra llamada al modelo.
-- El historial completo de conversación se mantiene en memoria y no tiene
-  persistencia entre ejecuciones; la memoria persistente solo conserva los
-  datos guardados expresamente con `/memoria recordar`.
-- Las operaciones principales son síncronas dentro de sus módulos.
-- La interfaz puede realizar cambios visuales desde el hilo principal y tiene
-  todavía funciones deshabilitadas.
-- Requiere una conexión de Internet para descargar el modelo.
+- La conversación no conserva el historial completo entre ejecuciones; la
+  memoria persistente solo guarda lo que se solicita expresamente con
+  `/memoria recordar`. Los datos musicales sí se guardan por perfil en SQLite.
+- SQLite no cifra las bases locales. No guardes contraseñas ni información
+  altamente sensible en la memoria o biblioteca musical.
+- La búsqueda y reproducción musical dependen de Internet, yt-dlp, VLC y de la
+  disponibilidad de los contenidos en las plataformas de origen.
+- Los modelos de Ollama y el programa Ollama se instalan por separado; no están
+  incluidos en el código de THANIA.
+- La búsqueda de empleo permanece desactivada. Biblioteca general, adjuntos,
+  documentos y métricas todavía no están implementados en la aplicación.
+- El repositorio aún no incluye una configuración de empaquetado probada. Un
+  ejecutable de THANIA no incluiría automáticamente Ollama, sus modelos ni el
+  motor nativo de VLC.
 
 ## Desarrollo futuro
 
@@ -301,34 +327,13 @@ Posibles líneas de evolución:
 - Adjuntar documentos y otros archivos.
 - Biblioteca y organización de conversaciones.
 - Métricas de uso y generación.
-- Mejoras de pruebas automatizadas.
-- Separación más flexible entre la interfaz y los módulos.
 - Empaquetado como aplicación ejecutable.
 - Preparación para Linux y macOS.
 - Mejor gestión de errores y recuperación ante fallos de Ollama o Internet.
 
-### Registro temporal de mejoras — 05/12/2026
-
-Pendientes identificados en la revisión general:
-
-- [ ] **Empleos:** decidir si se reactiva el módulo en la aplicación o si se
-  mantiene deshabilitado; validar los scrapers antes de habilitarlo.
-- [ ] **IA:** limitar o resumir el historial de chat y medir la latencia de
-  clasificación y respuesta.
-- [ ] **Memoria:** definir controles de privacidad y añadir opciones de
-  exportación y borrado completo de recuerdos.
-- [ ] **Música:** evaluar persistencia opcional de la cola y mejorar la
-  recuperación ante errores del stream o del reproductor.
-- [ ] **Core:** definir y probar garantías de concurrencia y cancelación entre
-  módulos.
-- [ ] **Interfaz:** ampliar pruebas de accesibilidad y ventanas; separar
-  responsabilidades conforme crezcan las funciones.
-- [ ] **Pruebas:** añadir pruebas de aceptación opcionales con Ollama y streams
-  reales, sin hacer depender de la red la suite normal.
-
-> Registro temporal: al implementar o modificar un pendiente, actualiza esta
-> lista y elimina el punto cuando quede resuelto. Cuando no queden puntos,
-> elimina esta sección.
+Para distribuir una versión de escritorio, primero se debe definir y probar un
+proceso de empaquetado en Windows que incluya los recursos de la interfaz y
+verifique Ollama, sus modelos y VLC como dependencias externas.
 
 ## Licencia
 
