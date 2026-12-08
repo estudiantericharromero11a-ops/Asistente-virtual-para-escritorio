@@ -3,9 +3,9 @@
 El módulo integra en THANIA el reproductor de escritorio implementado en
 `modules/music_module/desktop_player.py`: yt-dlp busca canciones o resuelve
 playlists y VLC reproduce sus streams directamente, sin guardar archivos de
-audio. El chat, la cola de
-reproducción y los controles usan la interfaz Tkinter y el tema de THANIA; no
-se abre una ventana de reproductor separada.
+audio. El chat, la cola y los ajustes usan la interfaz Tkinter de THANIA; el
+reproductor visual es una ventana compacta flotante opcional, implementada en
+el módulo de interfaz.
 
 No se requiere clave de API, perfil de Chrome ni parámetros adicionales. El
 sistema de búsqueda por yt-dlp requiere conexión a Internet, `yt-dlp`,
@@ -64,10 +64,16 @@ disponibles:
   sin cambiar el perfil activo; también puedes preguntar «¿cuáles son las
   canciones guardadas en el perfil de <nombre>?». `/music profile list` sin
   nombre sigue mostrando los perfiles disponibles.
+- `/music profile delete <nombre>` elimina el perfil y todos sus datos
+  asociados (playlists y canciones, favoritos, gustos, bloqueos, historial,
+  feedback y sesión guardada). Si era el perfil activo, selecciona otro
+  automáticamente; no permite eliminar el último perfil.
 - `/music prefer artista <nombre>`, `/music prefer género <nombre>` y
   `/music prefer estilo <preferencia>`: guardan preferencias para el perfil
   activo. `/music forget <artista|género|estilo> <valor>` las elimina.
 - `/music preferences`: muestra las preferencias musicales.
+  También puedes preguntar «háblame un poco de mis gustos musicales» para
+  recibir un resumen conversacional de las preferencias del perfil activo.
 - `/music history [cantidad]`: muestra hasta 100 reproducciones recientes;
   también puedes pedir «muéstrame el historial de canciones».
 - `/favorite`: marca o desmarca la canción actual; `/favorites` lista las
@@ -88,29 +94,46 @@ También se reconocen instrucciones naturales como «pon música de Coldplay»,
 «canción anterior», «repite la playlist», «mezcla la cola» y «baja el volumen».
 Las órdenes generales como «Thania, pon música», «pon algo que me guste» o
 «pon música para estudiar» se resuelven directamente en este módulo. THANIA
-prepara una mezcla de hasta 10 búsquedas basada en el perfil, el historial y
-señales de descubrimiento; los resultados se contrastan con los rechazos,
-reproducciones recientes y diversidad de artistas configurados. Las búsquedas
-se resuelven contra el catálogo disponible en línea; si no hay suficientes
-señales o resultados, la mezcla puede ser más corta. Las preferencias, favoritos,
-feedback e historial se guardan por perfil en la biblioteca local, separados de
-la memoria conversacional. El historial conserva hasta 100 canciones por perfil.
-Las recopilaciones largas, como mixes o compilaciones de más de 15 minutos, se
-omiten de las búsquedas normales; para reproducirlas, pide explícitamente el
-mix, álbum o video.
-El reproductor actual es local a este equipo. Se aceptan temporizadores con
-duración explícita, como «pon música por 30 minutos» o «pon música y apágala en
-una hora»: al vencer, se pausa la reproducción y se conserva la cola. Las alarmas,
+prepara una mezcla basada en el perfil, el historial y señales de descubrimiento;
+su longitud se configura entre 1 y 30 búsquedas (10 al inicio). Los resultados
+se contrastan con los bloqueos, reproducciones recientes y límites de diversidad
+de artistas configurados. Las búsquedas se resuelven contra el catálogo
+disponible en línea; si no hay suficientes señales o resultados, la mezcla
+puede ser más corta. Las preferencias, favoritos, bloqueos, ajustes de gusto, feedback,
+historial, playlists y sesión guardada se conservan por perfil en la biblioteca
+local, separados de la memoria conversacional. El historial conserva hasta 100
+canciones por perfil.
+Las búsquedas de géneros y recomendaciones revisan varios resultados y prefieren
+canciones individuales. Se descartan mixes, medleys, playlists, álbumes completos
+y títulos con señales de recopilación (por ejemplo, «Vol. 1» o varias etiquetas),
+aunque sean videos cortos. También se filtran títulos como «Canciones más
+escuchadas» y «Las más románticas». «Mi mix» se interpreta como una cola personalizada,
+no como un video largo de YouTube. Las pistas de más de diez minutos se
+descartan automáticamente. Se permiten si el usuario pide una canción concreta,
+un mix, medley, playlist, recopilación, álbum completo o video, o proporciona el
+enlace directo; una clasificación de la IA no concede ese permiso por sí sola.
+La validación también se aplica a la canción activa y a la cola al restaurar una
+sesión: las pistas largas antiguas sin permiso guardado se omiten, mientras que
+las excepciones explícitas se conservan por pista.
+Al pedir una canción nueva mientras otra suena, THANIA pausa temporalmente la
+actual, reproduce la solicitada y luego la retoma en la misma posición; la cola
+permanece intacta. «Cállate», «silencio» y órdenes similares pausan el audio solo
+si está reproduciéndose, sin vaciar la cola.
+El reproductor es local a este equipo y requiere Internet para buscar y
+reproducir streams. Se aceptan temporizadores con duración explícita, como
+«pon música por 30 minutos» o «pon música y apágala en una hora»: al vencer,
+se pausa la reproducción y se conserva la cola. Las alarmas,
 los horarios recurrentes, «hasta que me duerma» sin duración y la selección de
 otros dispositivos no están implementados; esas peticiones se informan desde el
 módulo de música en vez de enviarse al chat.
 También puedes pedir «recomiéndame música» o buscar directamente con
-«reproduce <título>» y «play <título>». Las recomendaciones usan
-preferencias, favoritos y canciones completadas; los saltos tempranos reducen
-la afinidad estimada. No se consultan datos de otros perfiles ni servicios
-externos, y las sugerencias se muestran antes de reproducir. Las órdenes
-reconocidas se envían directamente al módulo de música; las frases ambiguas
-continúan por el flujo de conversación habitual.
+«reproduce <título>» y «play <título>». Las recomendaciones locales combinan
+preferencias, favoritos, feedback, bloqueos e historial; las reproducciones
+completadas y los saltos influyen en las sugerencias. No consultan datos de otros
+perfiles ni servicios externos, y se muestran antes de reproducir. Las búsquedas
+de canciones sí requieren Internet y consultan los proveedores configurados.
+Las órdenes reconocidas se envían directamente al módulo de música; las frases
+ambiguas continúan por el flujo de conversación habitual.
 
 Las órdenes musicales también permiten quitar una canción de la cola, excluir
 canciones, artistas o géneros durante la lista o por un periodo, bloquearlos
@@ -120,54 +143,90 @@ mezclas; una petición directa de algo bloqueado requiere confirmación para
 reactivarlo. «Quita la música» pausa el reproductor y no borra la cola. Las
 órdenes ambiguas de quitar una canción actual solicitan confirmar si la
 exclusión debe durar solo esta lista o ser permanente.
+También se pueden consultar en lenguaje natural («¿qué artistas tengo
+bloqueados?») o con `/music blocks artists`; `/music blocks` muestra todas las
+categorías.
 
 Las sesiones automáticas usan las sugerencias locales del perfil activo o una
 búsqueda indicada por la persona. No eligen canciones de otros perfiles ni
 requieren reproducción automática al mostrar recomendaciones. Pausa, volumen y
 otros controles no relacionados con una nueva búsqueda no cancelan la sesión.
+Cuando termina una canción, la cola se completa con recomendaciones del perfil
+activo si quedan menos de cinco canciones pendientes. Si se pide continuar
+cuando no hay una canción activa ni búsquedas en curso, THANIA inicia una mezcla
+personalizada en vez de intentar reanudar una pista terminada.
+Al reanudar una pista guardada con la cola vacía o corta, también busca música
+variada según el tamaño de mezcla configurado.
 
-El panel independiente **Ajustes de interfaz → Música** incluye controles para pausar,
+El panel independiente **Ajustes de música** incluye controles para pausar,
 reanudar, volver a la canción anterior, saltar y detener. El botón de repetición
 alterna entre apagado, pista y playlist; el botón aleatorio cambia el orden de
 la cola pendiente. El botón de corazón guarda la canción actual en los favoritos
 del perfil. Al terminar la última canción, el botón central permite reproducirla
 de nuevo. La pestaña **Cola e historial** permite reordenar o quitar canciones
-y muestra las reproducciones recientes. El botón **Cola de música** en la barra
-lateral abre esa vista. El botón **Reproductor de música** abre un panel compacto con la
-canción actual, progreso, controles, favoritos, perfil activo y volumen. Las
+y muestra las reproducciones recientes. El botón **Ajustes de música** en la
+barra lateral abre el panel; `/queue` selecciona directamente esta vista. La
+pestaña **Reproducción** incluye un botón para abrir o cerrar el reproductor
+compacto, que muestra la canción actual, progreso, controles, favoritos,
+perfil activo y volumen. Las
 búsquedas se envían desde el chat, y los avisos de búsqueda, reproducción y
-error aparecen junto con la conversación.
+error aparecen en **Actividad de reproducción y cola** dentro de Configuración
+de música. El chat conserva la respuesta inicial de la orden. Las consultas
+de perfiles, gustos, favoritos, historial, recomendaciones y playlists también
+abren una ventana desplazable para mostrar la respuesta completa. En **Perfil
+y gustos** se pueden seleccionar los bloqueos para desbloquearlos; en
+**Biblioteca** se seleccionan canciones favoritas o de playlists para quitarlas
+o administrarlas.
 
 Las preferencias del perfil se usan como contexto para consultas generales,
 como «música para estudiar», y no alteran búsquedas de títulos o artistas
-concretos. La primera vez que se inicia el módulo de música, las preferencias
-musicales antiguas se copian una sola vez al perfil predeterminado; los
-recuerdos originales se conservan. Playlists, preferencias, favoritos e
-historial se almacenan por perfil en `~/.thania/music_library.sqlite3`. Las
+concretos. Si la IA detecta una petición genérica sin título ni artista,
+como «reproduce música», se inicia una mezcla personalizada en lugar de buscar
+literalmente la palabra «música». Si el perfil no tiene gustos guardados y está
+habilitada la pregunta inicial, THANIA pregunta qué canción, género o artista
+prefiere antes de reproducir. La primera vez que se inicia el módulo de música,
+las preferencias musicales antiguas se copian una sola vez al perfil
+predeterminado; los recuerdos originales se conservan. Playlists, preferencias,
+favoritos, bloqueos, ajustes de gusto, feedback, historial y sesiones de
+reproducción se almacenan por perfil en `~/.thania/music_library.sqlite3`. Las
 playlists locales pueden guardar búsquedas o enlaces de YouTube; la importación
 normal de una playlist remota crea una copia local y nunca modifica la fuente.
 La importación a gustos guarda sus canciones como favoritas del perfil activo.
-La migración asigna las playlists existentes al perfil predeterminado. La canción actual, posición,
-cola y modo de reproducción se guardan al cerrar y se reanudan cuando la persona
-vuelve a pedir música; no se inicia audio automáticamente al abrir la aplicación.
+La migración asigna las playlists existentes al perfil predeterminado. La canción
+actual, posición, cola y modo de reproducción se guardan al cerrar y se reanudan
+cuando la persona vuelve a pedir música; no se inicia audio automáticamente al abrir la aplicación.
+Al restaurar, el reproductor vuelve a validar la pista actual y la cola; sesiones
+anteriores sin el permiso explícito guardado no reanudan contenido largo.
 La sesión expira según el plazo configurable. Los perfiles se
 separan dentro de la app, pero no tienen PIN ni protegen los datos frente a
 otras personas con acceso a la misma cuenta de Windows.
 
 ## URLs de YouTube y Spotify
 
-El módulo acepta URLs públicas de YouTube y Spotify:
+El módulo acepta URLs públicas de YouTube y Spotify con estos límites:
 
 - Las URLs de canciones y playlists de YouTube las resuelve `yt-dlp`.
 - Las URLs de pista, álbum o playlist de Spotify leen los metadatos públicos
-  disponibles en el reproductor embebido de Spotify. Las listas de proveedores
-  externos son de solo lectura.
-- Cada título obtenido de Spotify se transforma en una búsqueda de YouTube.
-  El primer stream reproducible se añade a la cola.
+  disponibles mediante oEmbed o el reproductor embebido. No se inicia sesión
+  en Spotify ni se usa su catálogo para reproducir audio.
+- Cada título obtenido de Spotify se convierte en una búsqueda independiente de
+  YouTube y se añade el primer resultado reproducible. No se garantiza que sea
+  la misma grabación, versión o edición del enlace original. Las listas remotas
+  son de solo lectura; la importación de playlists implementada es para YouTube.
 
-Spotify no se reproduce desde su propia fuente protegida. Este comportamiento
-es equivalente al flujo usado por bots que resuelven un enlace de Spotify a
-partir de los metadatos y luego buscan una fuente reproducible.
+THANIA no ofrece un catálogo musical con licencia, Spotify Connect ni
+reproducción sin conexión. No sincroniza cuentas, biblioteca o cola entre
+dispositivos. Las playlists locales permiten crear, listar, añadir, quitar y
+reproducir canciones, pero no borrar una playlist completa ni reordenar sus
+canciones; sí se puede reordenar la cola de reproducción.
+
+Como referencia de alcance, Spotify ofrece [control entre dispositivos con
+Connect](https://support.spotify.com/us/article/spotify-connect/),
+[reproducción sin conexión](https://support.spotify.com/us/article/listen-offline/)
+y [edición y recomendaciones en playlists](https://support.spotify.com/us/article/create-playlists/).
+THANIA mantiene esos datos localmente y sus perfiles separan preferencias, no
+son cuentas ni mecanismos de autenticación. Si se distribuye el programa, hay
+que revisar las condiciones de uso y los derechos de cada fuente de audio.
 
 ## Componentes y ciclo de vida
 

@@ -37,10 +37,14 @@ MusicCommandAction = Literal[
     "remember_preference",
     "remove_preference",
     "list_preferences",
+    "music_block",
+    "music_unblock",
     "profile_list",
+    "blocked_list",
     "profile_favorites",
     "profile_create",
     "profile_use",
+    "profile_delete",
     "profile_current",
     "favorite_toggle",
     "favorite_list",
@@ -62,6 +66,7 @@ class MusicTasteAdjustment:
     action: Literal[
         "remove",
         "block",
+        "block_many",
         "remove_favorite",
         "unblock",
         "undo",
@@ -86,6 +91,7 @@ class MusicTasteAdjustment:
     intensity: Literal["soft", "medium", "strong", ""] = ""
     ask_scope: bool = False
     phrase: str = ""
+    targets: list[dict[str, str]] | None = None
 
 
 @dataclass(frozen=True)

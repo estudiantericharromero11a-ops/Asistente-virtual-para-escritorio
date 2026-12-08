@@ -13,6 +13,7 @@ from modules.model_settings import (
     save_model_preferences,
     validate_model_preferences,
 )
+from modules.interface.window_geometry import WindowGeometryManager
 
 ModelRole = Literal["chat", "classification", "embedding"]
 _ROLES: tuple[tuple[ModelRole, str], ...] = (
@@ -31,6 +32,8 @@ class ModelSettingsDialog:
         preferences: ModelPreferences,
         on_saved: Callable[[ModelPreferences], None],
         on_close: Callable[[], None],
+        *,
+        window_geometry_manager: WindowGeometryManager | None = None,
     ) -> None:
         self.preferences = preferences
         self.on_saved = on_saved
@@ -41,10 +44,16 @@ class ModelSettingsDialog:
 
         self.window = tk.Toplevel(parent)
         self.window.title("Modelos de IA · THANIA")
-        self.window.geometry("620x390")
-        self.window.minsize(540, 350)
         self.window.transient(parent)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
+        if window_geometry_manager is None:
+            self.window.geometry("620x390")
+            self.window.minsize(540, 350)
+        else:
+            window_geometry_manager.attach(
+                self.window,
+                "model_settings",
+            )
 
         container = tk.Frame(self.window, padx=22, pady=18)
         container.pack(fill=tk.BOTH, expand=True)

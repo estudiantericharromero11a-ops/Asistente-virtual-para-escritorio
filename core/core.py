@@ -32,7 +32,7 @@ class Core:
 
     def register_module(self, module: Module) -> None:
         """Registra un módulo antes del inicio del coordinador."""
-        if self._lifecycle.running:
+        if self._lifecycle.running or self._lifecycle.stopping:
             raise RuntimeError("No se pueden registrar módulos después del inicio")
         self._registry.register_module(module)
 
@@ -42,13 +42,13 @@ class Core:
         factory: Callable[[], Module],
     ) -> None:
         """Registra una fábrica que se ejecuta al usar el módulo por primera vez."""
-        if self._lifecycle.running:
+        if self._lifecycle.running or self._lifecycle.stopping:
             raise RuntimeError("No se pueden registrar módulos después del inicio")
         self._registry.register_factory(module_id, factory)
 
     def register_route(self, module_id: str, router: RequestRouter) -> None:
         """Registra una regla de enrutamiento hacia un módulo existente."""
-        if self._lifecycle.running:
+        if self._lifecycle.running or self._lifecycle.stopping:
             raise RuntimeError("No se pueden registrar rutas después del inicio")
         self._registry.register_route(module_id, router)
 

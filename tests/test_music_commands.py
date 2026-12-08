@@ -39,6 +39,15 @@ class MusicCommandTests(unittest.TestCase):
                 intensity="strong",
                 phrase="no pongas más a Carlos Vives",
             ),
+            "no recomiendes esta canción": MusicTasteAdjustment(
+                "block",
+                "song",
+                reference="current",
+                value="",
+                scope="permanent",
+                intensity="strong",
+                phrase="no recomiendes esta canción",
+            ),
             "hoy no quiero reguetón": MusicTasteAdjustment(
                 "block",
                 "genre",
@@ -79,6 +88,22 @@ class MusicCommandTests(unittest.TestCase):
                         taste=adjustment,
                     ),
                 )
+
+    def test_combined_genre_and_artist_dislike_is_blocked(self) -> None:
+        command = interpret_music_text(
+            "anota esto, no me gusta la música trap y menos Bad Bunny"
+        )
+        self.assertEqual(command.action, "taste_adjust")
+        self.assertIsNotNone(command.taste)
+        assert command.taste is not None
+        self.assertEqual(command.taste.action, "block_many")
+        self.assertEqual(
+            command.taste.targets,
+            [
+                {"entity_type": "genre", "value": "trap"},
+                {"entity_type": "artist", "value": "Bad Bunny"},
+            ],
+        )
         self.assertEqual(
             interpret_music_text("quita el volumen"),
             MusicCommand("volume", "0"),
@@ -139,6 +164,10 @@ class MusicCommandTests(unittest.TestCase):
             MusicCommand("profile_use", name="Ana"),
         )
         self.assertEqual(
+            parse_music_command("/music profile delete Ana Doe"),
+            MusicCommand("profile_delete", name="Ana Doe"),
+        )
+        self.assertEqual(
             parse_music_command("/music profile list richar"),
             MusicCommand("profile_favorites", name="richar"),
         )
@@ -157,6 +186,14 @@ class MusicCommandTests(unittest.TestCase):
         self.assertEqual(
             parse_music_command("/music forget artista Coldplay"),
             MusicCommand("remove_preference", "Coldplay", mode="artist"),
+        )
+        self.assertEqual(
+            parse_music_command("/music block artist -- Daft Punk"),
+            MusicCommand("music_block", "Daft Punk", mode="artist"),
+        )
+        self.assertEqual(
+            parse_music_command("/music unblock canción -- One More Time"),
+            MusicCommand("music_unblock", "One More Time", mode="song"),
         )
         self.assertEqual(
             parse_music_command("/music history 12"),
@@ -224,6 +261,15 @@ class MusicCommandTests(unittest.TestCase):
                 "Yellow",
             ),
             "recomiéndame música": MusicCommand("recommendations_list"),
+            "háblame un poco de mis gustos musicales": MusicCommand(
+                "list_preferences"
+            ),
+            "¿Cuáles son mis preferencias musicales?": MusicCommand(
+                "list_preferences"
+            ),
+            "Thania, cuéntame algo de mis gustos musicales": MusicCommand(
+                "list_preferences"
+            ),
             "inicia una sesión musical de jazz": MusicCommand(
                 "session_start",
                 "jazz",
@@ -238,6 +284,34 @@ class MusicCommandTests(unittest.TestCase):
         for phrase, expected in examples.items():
             with self.subTest(phrase=phrase):
                 self.assertEqual(interpret_music_text(phrase), expected)
+
+    def test_blocked_music_lists_are_recognized_in_natural_language(self) -> None:
+        examples = {
+            "que artistas tengo bloqueados": MusicCommand(
+                "blocked_list",
+                mode="artist",
+            ),
+            "¿qué artistas tengo bloqueados?": MusicCommand(
+                "blocked_list",
+                mode="artist",
+            ),
+            "muestra mis canciones bloqueadas": MusicCommand(
+                "blocked_list",
+                mode="song",
+            ),
+            "qué géneros están bloqueados": MusicCommand(
+                "blocked_list",
+                mode="genre",
+            ),
+            "¿qué tengo bloqueado?": MusicCommand("blocked_list"),
+        }
+        for phrase, expected in examples.items():
+            with self.subTest(phrase=phrase):
+                self.assertEqual(interpret_music_text(phrase), expected)
+        self.assertEqual(
+            parse_music_command("/music blocks artists"),
+            MusicCommand("blocked_list", mode="artist"),
+        )
 
     def test_natural_language_extracts_artist_and_local_playlist_entities(self) -> None:
         self.assertEqual(

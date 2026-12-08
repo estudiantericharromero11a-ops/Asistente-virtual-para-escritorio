@@ -22,8 +22,9 @@ interactúan solo con esta clase.
 - `dispatch_routed(default_module_id, request, emit=None)`: aplica las rutas
   en orden de registro; usa el módulo predeterminado si ninguna devuelve una
   solicitud.
-- `stop()`: intenta detener los módulos iniciados; conserva los que fallen para
-que una llamada posterior pueda reintentar su cierre.
+- `stop()`: deja de aceptar solicitudes, espera a que terminen los despachos
+síncronos en curso y detiene los módulos iniciados; conserva los que fallen
+para que una llamada posterior pueda reintentar su cierre.
 
 ## Orden de uso y ciclo de vida
 
@@ -39,17 +40,19 @@ Si falla el inicio de un módulo, el despacho propaga el error y el módulo no
 queda marcado como iniciado. El módulo debe limpiar los recursos parciales
 antes de propagarlo.
 
-`stop` intenta detener todos los módulos iniciados aunque algunos fallen.
-Conserva como activos los módulos cuya detención falló, para que se puedan
-reintentar en una llamada posterior, y lanza un `ExceptionGroup` por cada
-intento fallido. Mientras queden módulos pendientes, no se permite reiniciar o
-registrar componentes. Tras una detención normal, llamadas adicionales a
-`stop` no tienen efecto.
+`stop` deja de aceptar solicitudes y espera a que terminen los despachos
+síncronos activos antes de detener módulos. Intenta detenerlos todos aunque
+algunos fallen. Conserva como activos los módulos cuya detención falló, para
+que se puedan reintentar en una llamada posterior, y lanza un `ExceptionGroup`
+por cada intento fallido. Mientras se cierra, no se aceptan nuevas solicitudes
+ni registros; mientras queden módulos pendientes, no se permite reiniciar.
+Tras una detención normal, llamadas adicionales a `stop` no tienen efecto.
 
 ## Errores visibles al llamador
 
-- `RuntimeError`: registro después del inicio, inicio repetido o despacho antes
-  de iniciar el Core.
+- `RuntimeError`: registro después del inicio, inicio repetido, despacho antes
+  de iniciar el Core, o intento de cerrar desde una solicitud activa del mismo
+  hilo.
 - `KeyError`: módulo destino inexistente.
 - `TypeError`: una solicitud no es `ModuleRequest`, una ruta devuelve algo
   distinto de `ModuleRequest`/`None`, un módulo emite algo distinto de
@@ -66,10 +69,12 @@ Los mensajes de diagnóstico del Core se escriben en la salida estándar.
 
 ## Concurrencia
 
-El Core sincroniza el inicio, el conteo de solicitudes y las descargas; no
-serializa los métodos `handle` de un módulo. Las operaciones y callbacks son
-síncronos, por lo que la aplicación y cada módulo deben controlar el acceso
-concurrente a su propio estado.
+El Core sincroniza el inicio, el conteo de solicitudes, las descargas y el
+cierre; no serializa los métodos `handle` de un módulo. Las operaciones y
+callbacks son síncronos, por lo que la aplicación y cada módulo deben controlar
+el acceso concurrente a su propio estado. El cierre espera únicamente a
+despachos síncronos: el trabajo en segundo plano de cada módulo debe
+interrumpirse o liberarse desde su propio `stop()`.
 
 El Core no conoce Tkinter ni gestiona ventanas. La capa de aplicación conserva
 ese límite y la interfaz debe mantener las operaciones de widgets en su hilo

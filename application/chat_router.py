@@ -5,16 +5,18 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from core.contracts import ModuleEvent, ModuleRequest, ModuleResponse
 from core.core import Core
 from core.process_log import log_process
+from modules.IA_module.stop_control import es_comando_silencio
 
 _LONGFORM_REQUEST = re.compile(
-    r"\b(?:mix(?:es)?|mezcla(?:s)?|medley|compilaci[oó]n|"
-    r"recopilaci[oó]n|playlist|radio|full album|"
-    r"(?:[aá]lbum|disco)\s+completo|v[ií]deo?)\b",
+    r"\b(?:mix(?:es)?|mezcla(?:s)?|medley|playlists?|"
+    r"listas?\s+de\s+reproducci[oó]n|radio|"
+    r"compilaci[oó]n|recopilaci[oó]n|full album|"
+    r"(?:[aá]lbum|disco)\s+completo|v[ií]deo(?:\s+completo)?)\b",
     re.IGNORECASE,
 )
 
@@ -39,15 +41,49 @@ class ChatRouter:
         mostrar: Callable[[str], None],
     ) -> ModuleResponse:
         """Resuelve comandos locales o envía el mensaje al módulo de IA."""
+        if es_comando_silencio(texto):
+            response = self._pause_music_for_silence(mostrar)
+            if response is not None:
+                return response
+            return self._dispatch_ai_chat(texto, mostrar)
+
         respuesta_comando = self._dispatch_music_command(texto, mostrar)
         if respuesta_comando is not None:
             return respuesta_comando
 
+        return self._dispatch_ai_chat(texto, mostrar)
+
+    def _dispatch_ai_chat(
+        self,
+        texto: str,
+        mostrar: Callable[[str], None],
+    ) -> ModuleResponse:
         return self._core.dispatch(
             "ia",
             ModuleRequest("chat", {"text": texto}),
-            emit=lambda evento: self._handle_ai_event(evento, mostrar),
+            emit=lambda evento: self._handle_ai_event(
+                evento,
+                mostrar,
+                requested_text=texto,
+            ),
         )
+
+    def _pause_music_for_silence(
+        self,
+        mostrar: Callable[[str], None],
+    ) -> ModuleResponse | None:
+        if self._core.is_module_active("musica") is not True:
+            return None
+        state = self.music_player_state()
+        if not state["active"] or state["paused"]:
+            return None
+        response = self._core.dispatch(
+            "musica",
+            ModuleRequest("pause"),
+        )
+        response_text = self._require_text(response, "música")
+        mostrar(response_text)
+        return ModuleResponse({"text": response_text})
 
     def nueva_conversacion(self) -> str:
         """Crea un contexto nuevo mediante el módulo de IA."""
@@ -163,6 +199,21 @@ class ChatRouter:
             "queued_tracks": queued_tracks,
             "history_tracks": history_tracks,
         }
+
+    def music_library_state(
+        self,
+        playlist_name: str | None = None,
+    ) -> Mapping[str, object]:
+        """Obtiene los perfiles y elementos de biblioteca de música."""
+        payload: dict[str, object] = {}
+        if playlist_name is not None:
+            payload["playlist_name"] = playlist_name
+        response = self._core.dispatch(
+            "musica",
+            ModuleRequest("music_settings_state", payload),
+            log_request=False,
+        )
+        return response.payload
 
     def set_music_volume(self, level: int) -> str:
         """Cambia el volumen desde los controles gráficos."""
@@ -317,7 +368,31 @@ class ChatRouter:
             mostrar(response_text)
             return ModuleResponse({"text": response_text})
         notified_by_player = False
-        if command.action == "remember_preference":
+        if command.action in ("music_block", "music_unblock"):
+            action = (
+                "block"
+                if command.action == "music_block"
+                else "unblock"
+            )
+            payload: dict[str, object] = {
+                "action": action,
+                "entity_type": command.mode,
+                "reference": "name",
+                "value": command.argument,
+                "scope": "permanent",
+                "phrase": (
+                    f"Ajustes de música: {action} "
+                    f"{command.mode} {command.argument}"
+                ),
+            }
+            if action == "block":
+                payload["intensity"] = "strong"
+            response = self._core.dispatch(
+                "musica",
+                ModuleRequest("taste_adjust", payload),
+            )
+            response_text = self._require_text(response, "música")
+        elif command.action == "remember_preference":
             if not command.argument:
                 category = {
                     "artist": "artista",
@@ -432,6 +507,7 @@ class ChatRouter:
             response_text = self._require_text(response, "música")
             if self._music_queue_requested is not None:
                 self._music_queue_requested()
+                notified_by_player = True
         elif command.action == "queue_move":
             positions = command.argument.split()
             if len(positions) != 2 or not all(
@@ -484,7 +560,9 @@ class ChatRouter:
             response_text = self._require_text(response, "música")
         elif command.action == "play_next":
             payload: dict[str, object] = {"source": command.argument}
-            if _allows_longform_playback(command.argument):
+            if command.mode != "taste" or _allows_longform_playback(
+                command.argument
+            ):
                 payload["allow_longform"] = True
             response = self._core.dispatch(
                 "musica",
@@ -516,7 +594,9 @@ class ChatRouter:
                 ModuleRequest("play_personalized"),
             )
             response_text = self._require_text(response, "música")
-            notified_by_player = True
+            notified_by_player = (
+                response.payload.get("requires_user_input") is not True
+            )
         elif command.action == "unsupported":
             response = self._core.dispatch(
                 "musica",
@@ -532,10 +612,17 @@ class ChatRouter:
                 payload: dict[str, object] = {
                     "source": command.argument,
                 }
+                if command.mode != "taste" or _allows_longform_playback(
+                    command.argument
+                ):
+                    payload["allow_longform"] = True
+                if (
+                    command.action == "play"
+                    and not _is_playlist_url(command.argument)
+                ):
+                    payload["interrupt_current"] = True
                 if command.mode == "taste":
                     payload["use_preferences"] = True
-                if _allows_longform_playback(command.argument):
-                    payload["allow_longform"] = True
                 response = self._core.dispatch(
                     "musica",
                     ModuleRequest(
@@ -613,6 +700,7 @@ class ChatRouter:
         elif command.action in (
             "profile_list",
             "profile_current",
+            "blocked_list",
             "profile_favorites",
             "favorite_toggle",
             "favorite_list",
@@ -621,16 +709,18 @@ class ChatRouter:
             action = {
                 "profile_list": "profile_list",
                 "profile_current": "profile_current",
+                "blocked_list": "music_blocks_list",
                 "profile_favorites": "profile_favorites",
                 "favorite_toggle": "favorite_toggle",
                 "favorite_list": "favorite_list",
                 "recommendations_list": "recommendations_list",
             }[command.action]
-            payload = (
-                {"name": command.name}
-                if command.action == "profile_favorites"
-                else {}
-            )
+            if command.action == "profile_favorites":
+                payload = {"name": command.name}
+            elif command.action == "blocked_list" and command.mode:
+                payload = {"entity_type": command.mode}
+            else:
+                payload = {}
             response = self._core.dispatch(
                 "musica",
                 ModuleRequest(action, payload),
@@ -654,7 +744,11 @@ class ChatRouter:
                 ModuleRequest(command.action, payload),
             )
             response_text = self._require_text(response, "música")
-        elif command.action in ("profile_create", "profile_use"):
+        elif command.action in (
+            "profile_create",
+            "profile_use",
+            "profile_delete",
+        ):
             response = self._core.dispatch(
                 "musica",
                 ModuleRequest(
@@ -691,6 +785,8 @@ class ChatRouter:
         self,
         event: ModuleEvent,
         mostrar: Callable[[str], None],
+        *,
+        requested_text: str = "",
     ) -> None:
         log_process(
             "application",
@@ -721,11 +817,38 @@ class ChatRouter:
                 and bool(artist.strip())
                 and not (isinstance(track, str) and bool(track.strip()))
             )
+            if not is_specific_song:
+                from modules.music_module.music_commands import (
+                    interpret_music_text,
+                )
+
+                command = interpret_music_text(f"pon {query.strip()}")
+                if (
+                    command is not None
+                    and command.action == "play_personalized"
+                ):
+                    response = self._core.dispatch(
+                        "musica",
+                        ModuleRequest("play_personalized"),
+                    )
+                    response_text = self._require_text(response, "música")
+                    if response.payload.get("requires_user_input") is True:
+                        mostrar(response_text)
+                    return
             enqueue_payload: dict[str, object] = {
                 "source": query,
-                "use_preferences": not is_specific_song,
             }
-            if _allows_longform_playback(query):
+            if is_specific_song:
+                enqueue_payload["use_preferences"] = False
+            if (
+                not artist_search
+                and not _is_playlist_url(requested_text or query)
+            ):
+                enqueue_payload["interrupt_current"] = True
+            if (
+                _allows_longform_playback(requested_text)
+                or (isinstance(track, str) and bool(track.strip()))
+            ):
                 enqueue_payload["allow_longform"] = True
             if artist_search:
                 enqueue_payload["artist"] = True
@@ -787,6 +910,20 @@ class ChatRouter:
 
 
 def _allows_longform_playback(source: str) -> bool:
-    if urlsplit(source.strip()).scheme.casefold() in {"http", "https"}:
+    if (
+        urlsplit(source.strip()).scheme.casefold() in {"http", "https"}
+        or re.search(r"https?://\S+", source, re.IGNORECASE) is not None
+    ):
         return True
     return _LONGFORM_REQUEST.search(source) is not None
+
+
+def _is_playlist_url(source: str) -> bool:
+    match = re.search(r"https?://\S+", source, re.IGNORECASE)
+    if match is None:
+        return False
+    parsed = urlsplit(match.group(0))
+    return (
+        "playlist" in parsed.path.casefold()
+        or bool(parse_qs(parsed.query).get("list"))
+    )

@@ -9,16 +9,23 @@ comandos y recibe los eventos de fin/error en esa misma cola, sin sondeo
 periódico mientras está inactivo.
 `music_commands/` separa modelos, comandos slash e interpretación directa de
 lenguaje natural. `library.py` persiste perfiles, playlists, preferencias,
-favoritos e historial en SQLite; conserva los datos separados por perfil y
-migra las playlists antiguas al perfil predeterminado.
-`recommendations.py` deriva sugerencias reproducibles únicamente de las
-preferencias, favoritos e historial del perfil activo, sin llamadas externas.
-`session_manager.py` controla sesiones con un máximo de 30 minutos, confirmación
-para continuar y deduplicación de pistas entre periodos; el controlador invalida
-las búsquedas de sesión vencidas antes de que puedan llegar a VLC.
+favoritos, bloqueos, ajustes de gusto, feedback, historial y sesiones de
+reproducción en SQLite. Los datos se separan por perfil, las eliminaciones de
+perfil borran sus datos asociados y las playlists antiguas se migran al perfil
+predeterminado.
+`recommendations.py` produce sugerencias con heurísticas locales a partir de
+preferencias, favoritos, feedback, bloqueos e historial del perfil activo; no
+consulta otros perfiles ni servicios externos.
+`session_manager.py` controla sesiones con duración configurable (30 minutos
+por defecto), confirmación para continuar y deduplicación de pistas; el
+controlador invalida las búsquedas de sesión vencidas antes de que lleguen a
+VLC.
 
-El paquete no abre una ventana propia. Los avisos y controles se integran en la
-interfaz de chat de THANIA. La base local se crea bajo `~/.thania`; los perfiles
-son separadores de datos y no mecanismos de autenticación.
+El paquete musical no construye widgets: los avisos y controles se integran en
+la interfaz de THANIA, que también aloja el panel de Ajustes de música y el
+reproductor compacto flotante. La base local se crea bajo `~/.thania`; los
+perfiles son separadores de datos, no mecanismos de autenticación. La búsqueda
+y reproducción de streams requiere Internet, yt-dlp y VLC; las URLs de Spotify
+solo aportan metadatos para buscar coincidencias en YouTube.
 
 Consulta [el contrato del controlador](adapter.md).

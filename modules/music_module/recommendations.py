@@ -6,6 +6,7 @@ import unicodedata
 from dataclasses import dataclass, field
 
 from modules.music_module.library import (
+    MusicBlockEntry,
     MusicFavorite,
     MusicFeedbackEntry,
     MusicPreference,
@@ -35,6 +36,7 @@ def build_recommendations(
     *,
     limit: int = 5,
     feedback: list[MusicFeedbackEntry] | None = None,
+    blocks: list[MusicBlockEntry] | None = None,
 ) -> list[MusicRecommendation]:
     """Construye sugerencias trazables, sin consultas externas ni auto-reproducción."""
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10:
@@ -222,6 +224,25 @@ def build_recommendations(
                 f"Te gustaron {likes} canción(es) de este estilo.",
                 min(85, 60 + 5 * likes),
             )
+
+    for candidate in candidates.values():
+        command = _normalize(candidate.command)
+        for block in blocks or []:
+            target = _normalize(block.value)
+            if not target:
+                continue
+            if (
+                block.entity_type == "artist"
+                and command == _normalize(f"/artist {block.value}")
+            ):
+                candidate.score = 0
+                break
+            if block.entity_type == "genre" and (
+                target in command
+                and command.startswith("/play ")
+            ):
+                candidate.score = 0
+                break
 
     for candidate in candidates.values():
         command = _normalize(candidate.command)

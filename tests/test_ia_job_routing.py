@@ -124,6 +124,76 @@ class ChatRoutingTests(unittest.TestCase):
         "modules.IA_module.intent_classifier.chat_ollama",
         return_value={
             "message": {
+                "content": (
+                    '{"intent":"resume_music","query":"fuera de la cola",'
+                    '"track":"","artist":""}'
+                ),
+            }
+        },
+    )
+    def test_media_classifier_ignores_query_text_on_resume_controls(
+        self,
+        _chat_ollama: Mock,
+    ) -> None:
+        intent = detectar_intencion_media(
+            "sigue reproduciendo música fuera de la cola",
+            model="classifier-model",
+        )
+
+        self.assertEqual(intent, MediaIntent("resume_music", ""))
+
+    @patch(
+        "modules.IA_module.intent_classifier.chat_ollama",
+        return_value={
+            "message": {
+                "content": (
+                    '{"intent":"play_music",'
+                    '"query":"buenos noches thania, reproduce música",'
+                    '"track":"","artist":""}'
+                ),
+            }
+        },
+    )
+    def test_media_classifier_removes_greeting_but_keeps_music_command(
+        self,
+        chat_ollama: Mock,
+    ) -> None:
+        intent = detectar_intencion_media(
+            "buenos noches thania, reproduce música",
+            model="classifier-model",
+        )
+
+        self.assertEqual(intent, MediaIntent("play_music", "música"))
+        user_message = chat_ollama.call_args.kwargs["messages"][1]["content"]
+        self.assertEqual(user_message, "reproduce música")
+
+    @patch(
+        "modules.IA_module.intent_classifier.chat_ollama",
+        return_value={
+            "message": {
+                "content": (
+                    '{"intent":"play_music","query":"música",'
+                    '"track":"","artist":""}'
+                ),
+            }
+        },
+    )
+    def test_classifier_sends_unregistered_listening_phrase_to_ai(
+        self,
+        chat_ollama: Mock,
+    ) -> None:
+        intent = detectar_intencion_media(
+            "quiero escuchar algo que me guste",
+            model="classifier-model",
+        )
+
+        self.assertEqual(intent, MediaIntent("play_music", "música"))
+        chat_ollama.assert_called_once()
+
+    @patch(
+        "modules.IA_module.intent_classifier.chat_ollama",
+        return_value={
+            "message": {
                 "content": '{"intent":"set_volume","query":"","level":30}',
             }
         },

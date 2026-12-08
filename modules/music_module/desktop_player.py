@@ -34,6 +34,7 @@ class Track:
     source_id: str | None = None
     source_url: str | None = None
     playlist_title: str = field(default="", compare=False, repr=False)
+    longform_allowed: bool = field(default=False, compare=False, repr=False)
 
 
 def resolve_track(query: str) -> Track:
@@ -302,9 +303,7 @@ def iter_tracks(
 
 
 def is_long_compilation(track: Track) -> bool:
-    """Identifica recopilaciones extensas que no deben sonar por defecto."""
-    if track.duration < 15 * 60:
-        return False
+    """Identifica mezclas y recopilaciones que no son canciones individuales."""
     title = "".join(
         character
         for character in unicodedata.normalize(
@@ -313,14 +312,19 @@ def is_long_compilation(track: Track) -> bool:
         )
         if not unicodedata.combining(character)
     )
-    return bool(
-        re.search(
-            r"\b(?:mix(?:es)?|medley|non[\s-]?stop|compilacion|"
-            r"recopilacion|playlist|best of|greatest hits|los exitos|"
-            r"exitos mas grandes|full album|album completo)\b",
-            title,
-        )
-    )
+    if re.search(
+        r"\b(?:mix(?:es)?|medley|non[\s-]?stop|compilacion|"
+        r"recopilacion|playlist|best of|greatest hits|los exitos|"
+        r"exitos mas grandes|canciones mas escuchadas|"
+        r"canciones mas populares|las mas romanticas|"
+        r"mejores canciones|lo mejor de|full album|album completo|"
+        r"vol(?:ume|umen)?\.?[\s._-]*\d+)\b",
+        title,
+    ):
+        return True
+    if len(re.findall(r"(?<!\w)#\w+", title)) >= 2:
+        return True
+    return track.duration > 10 * 60
 
 
 def _playlist_entry_url(item: dict[str, Any]) -> str | None:
@@ -576,6 +580,22 @@ class PlaybackController:
         if not completed.wait(timeout=10):
             raise TimeoutError("VLC no respondió al añadir las canciones.")
 
+    def interrupt_track(self, track: Track) -> None:
+        """Reproduce una pista temporal sin modificar la cola existente."""
+        if not isinstance(track, Track):
+            raise TypeError("La interrupción requiere una pista válida.")
+        if is_long_compilation(track) and not track.longform_allowed:
+            raise ValueError(
+                "La pista supera el límite musical y no fue solicitada explícitamente."
+            )
+        completed = threading.Event()
+        errors: list[str] = []
+        self._commands.put(("interrupt", (track, completed, errors)))
+        if not completed.wait(timeout=10):
+            raise TimeoutError("VLC no respondió al interrumpir la reproducción.")
+        if errors:
+            raise RuntimeError(errors[0])
+
     def restore_session(
         self,
         current_track: Track,
@@ -586,7 +606,7 @@ class PlaybackController:
         shuffle: bool,
         volume: int,
     ) -> None:
-        """Restaura una sesión guardada en pausa, sin iniciar audio automáticamente."""
+        """Restaura y reproduce una sesión al recibir una orden explícita."""
         completed = threading.Event()
         errors: list[str] = []
         self._commands.put(
@@ -605,7 +625,7 @@ class PlaybackController:
                 ),
             )
         )
-        if not completed.wait(timeout=20):
+        if not completed.wait(timeout=8):
             raise TimeoutError("VLC no respondió al restaurar la sesión musical.")
         if errors:
             raise RuntimeError(errors[0])
@@ -708,6 +728,8 @@ class PlaybackController:
         history: list[Track] = []
         current: Track | None = None
         replay_track: Track | None = None
+        interrupted_tracks: list[tuple[Track, float, bool, bool]] = []
+        current_is_interrupted = False
         repeat_mode = "off"
         shuffle = False
         active_session_id: int | None = None
@@ -748,7 +770,7 @@ class PlaybackController:
             try:
                 import vlc
 
-                instance = vlc.Instance("--no-video")
+                instance = vlc.Instance("--no-video", "--quiet")
                 if instance is None:
                     raise RuntimeError("VLC no pudo crear una instancia.")
                 vlc_module = vlc
@@ -785,7 +807,7 @@ class PlaybackController:
             stop_player: bool,
             outcome: str | None = None,
         ) -> None:
-            nonlocal current, paused, generation
+            nonlocal current, paused, generation, current_is_interrupted
             if current is not None and outcome is not None:
                 report_track_event(current, outcome)
             generation += 1
@@ -797,22 +819,54 @@ class PlaybackController:
                     self._notify(f"Error al detener VLC: {error}")
             current = None
             paused = False
+            current_is_interrupted = False
+
+        def track_is_playable(track: Track) -> bool:
+            return not is_long_compilation(track) or track.longform_allowed
+
+        def omit_unrequested_longform(track: Track) -> None:
+            self._notify(
+                f"Omití «{track.title}»: supera diez minutos o parece una "
+                "recopilación no solicitada."
+            )
 
         def start_next(
             *,
             restore_position: float = 0.0,
             start_paused: bool = False,
             error_sink: list[str] | None = None,
+            track_override: Track | None = None,
+            is_interrupted: bool = False,
+            record_started: bool = True,
         ) -> None:
-            nonlocal current, paused, replay_track
+            nonlocal current, paused, replay_track, current_is_interrupted
             nonlocal end_callback, error_callback, generation
-            if current is not None or not pending:
+            if current is not None or (
+                not pending and track_override is None
+            ):
+                return
+            if track_override is None:
+                while pending and not track_is_playable(pending[0]):
+                    omit_unrequested_longform(pending.popleft())
+                if not pending:
+                    return
+            elif not track_is_playable(track_override):
+                omit_unrequested_longform(track_override)
+                if error_sink is not None:
+                    error_sink.append(
+                        "La pista supera el límite y no fue solicitada explícitamente."
+                    )
                 return
             try:
                 ensure_player()
-                track = pending.popleft()
+                track = (
+                    pending.popleft()
+                    if track_override is None
+                    else track_override
+                )
                 current = track
                 paused = False
+                current_is_interrupted = is_interrupted
                 track_generation = generation + 1
                 media = vlc_instance.media_new(track.stream_url)
                 player.set_media(media)
@@ -849,20 +903,43 @@ class PlaybackController:
                     player.pause()
                     paused = True
                 generation = track_generation
-                report_track_event(track, "started", restore_position)
-                self._notify(
-                    f"Reproduciendo ahora: {track.title} "
-                    f"({format_duration(track.duration)})."
-                )
+                if record_started:
+                    report_track_event(track, "started", restore_position)
+                if start_paused:
+                    self._notify(f"Restauré «{track.title}» en pausa.")
+                else:
+                    self._notify(
+                        f"Reproduciendo ahora: {track.title} "
+                        f"({format_duration(track.duration)})."
+                    )
             except Exception as error:
                 if error_sink is not None:
                     error_sink.append(str(error))
                 title = current.title if current else "la canción"
                 self._notify(f"No se pudo reproducir «{title}»: {error}")
-                if current is None:
+                if current is None and track_override is None:
                     pending.clear()
                 replay_track = None
                 clear_current(stop_player=True)
+
+        def resume_interrupted_track() -> bool:
+            while interrupted_tracks:
+                track, position, was_paused, was_interrupted = (
+                    interrupted_tracks.pop()
+                )
+                start_next(
+                    track_override=track,
+                    restore_position=position,
+                    start_paused=was_paused,
+                    is_interrupted=was_interrupted,
+                    record_started=False,
+                )
+                if current is not None:
+                    self._notify(
+                        f"Retomé «{track.title}» y conservé la cola."
+                    )
+                    return True
+            return False
 
         while running:
             action, value = self._commands.get()
@@ -874,27 +951,65 @@ class PlaybackController:
                 if session_id is not None and session_id != active_session_id:
                     add_completed.set()
                 else:
+                    playable_tracks = []
+                    for track in tracks:
+                        if track_is_playable(track):
+                            playable_tracks.append(track)
+                        else:
+                            omit_unrequested_longform(track)
                     if play_next:
-                        for track in reversed(tracks):
+                        for track in reversed(playable_tracks):
                             pending.appendleft(track)
                     elif shuffle:
-                        for track in tracks:
+                        for track in playable_tracks:
                             pending.insert(random.randrange(len(pending) + 1), track)
                     else:
-                        pending.extend(tracks)
+                        pending.extend(playable_tracks)
                     if current is not None:
-                        if len(tracks) == 1:
-                            self._notify(f"Añadido a la cola: {tracks[0].title}.")
-                        else:
+                        if len(playable_tracks) == 1:
                             self._notify(
-                                f"Añadidas {len(tracks)} canciones a la cola."
+                                f"Añadido a la cola: {playable_tracks[0].title}."
+                            )
+                        elif playable_tracks:
+                            self._notify(
+                                f"Añadidas {len(playable_tracks)} canciones a la cola."
                             )
                     else:
                         start_next()
-                        if len(tracks) > 1 and (current is not None or pending):
+                        if len(playable_tracks) > 1 and (
+                            current is not None or pending
+                        ):
                             self._notify(
-                                f"Playlist cargada: {len(tracks)} canciones."
+                                f"Playlist cargada: {len(playable_tracks)} canciones."
                             )
+            elif action == "interrupt":
+                track, completed, errors = value
+                if current is not None:
+                    if track_is_playable(current):
+                        position = max(0.0, player.get_time() / 1000)
+                        interrupted_tracks.append(
+                            (
+                                current,
+                                position,
+                                paused,
+                                current_is_interrupted,
+                            )
+                        )
+                        if not paused:
+                            player.pause()
+                    else:
+                        omit_unrequested_longform(current)
+                    clear_current(stop_player=True)
+                start_next(
+                    track_override=track,
+                    is_interrupted=bool(interrupted_tracks),
+                    error_sink=errors,
+                )
+                if current is None and interrupted_tracks:
+                    resume_interrupted_track()
+                if current is None and not errors:
+                    errors.append("No se pudo iniciar la pista solicitada.")
+                completed.set()
             elif action == "pause":
                 if current is None:
                     self._notify("No hay ninguna canción para pausar.")
@@ -913,13 +1028,24 @@ class PlaybackController:
                 if current is None:
                     self._notify("No hay ninguna canción para saltar.")
                 else:
+                    was_interrupted = (
+                        current_is_interrupted and bool(interrupted_tracks)
+                    )
                     history.append(current)
                     replay_track = None
                     clear_current(stop_player=True, outcome="skipped")
                     self._notify("Canción saltada.")
-                    start_next()
+                    if not was_interrupted or not resume_interrupted_track():
+                        start_next()
             elif action == "previous":
-                if not history:
+                if current_is_interrupted and interrupted_tracks:
+                    clear_current(
+                        stop_player=True,
+                        outcome="skipped",
+                    )
+                    replay_track = None
+                    resume_interrupted_track()
+                elif not history:
                     self._notify("No hay una canción anterior para reproducir.")
                 else:
                     if current is not None:
@@ -927,9 +1053,10 @@ class PlaybackController:
                         clear_current(stop_player=True, outcome="skipped")
                     else:
                         clear_current(stop_player=True)
-                    pending.appendleft(history.pop())
                     replay_track = None
-                    start_next()
+                    if not resume_interrupted_track():
+                        pending.appendleft(history.pop())
+                        start_next()
             elif action == "replay":
                 if current is not None or replay_track is None:
                     self._notify("No hay una canción terminada para repetir.")
@@ -987,25 +1114,36 @@ class PlaybackController:
                         "reproducción activa."
                     )
                 else:
-                    pending.extend(restored_queue)
-                    pending.appendleft(restored_current)
+                    for track in restored_queue:
+                        if track_is_playable(track):
+                            pending.append(track)
+                        else:
+                            omit_unrequested_longform(track)
+                    restore_current = track_is_playable(restored_current)
+                    if restore_current:
+                        pending.appendleft(restored_current)
+                    else:
+                        omit_unrequested_longform(restored_current)
                     history.extend(restored_history)
                     repeat_mode = restored_repeat_mode
                     shuffle = restored_shuffle
                     volume = restored_volume
-                    ensure_player()
-                    player.audio_set_volume(volume)
-                    start_next(
-                        restore_position=restored_position,
-                        start_paused=True,
-                        error_sink=errors,
-                    )
+                    if pending:
+                        ensure_player()
+                        player.audio_set_volume(volume)
+                        start_next(
+                            restore_position=(
+                                restored_position if restore_current else 0.0
+                            ),
+                            error_sink=errors,
+                        )
                 completed.set()
             elif action == "session_start":
                 if current is not None:
                     clear_current(stop_player=True, outcome="stopped")
                 pending.clear()
                 history.clear()
+                interrupted_tracks.clear()
                 replay_track = None
                 repeat_mode = "off"
                 active_session_id = value
@@ -1079,30 +1217,56 @@ class PlaybackController:
                 if current is not None and event_generation == generation:
                     title = current.title
                     ended_track = current
-                    if event_kind == "ended":
-                        report_track_event(
-                            ended_track,
-                            "completed",
-                            ended_track.duration,
-                        )
-                        if repeat_mode == "track":
-                            pending.appendleft(ended_track)
-                        elif repeat_mode == "playlist":
-                            pending.append(ended_track)
-                        else:
+                    if current_is_interrupted and interrupted_tracks:
+                        if event_kind == "ended":
+                            report_track_event(
+                                ended_track,
+                                "completed",
+                                ended_track.duration,
+                            )
                             if not history or history[-1] is not ended_track:
                                 history.append(ended_track)
                             replay_track = ended_track
-                    else:
-                        report_track_event(ended_track, "error")
-                        replay_track = None
-                    clear_current(stop_player=event_kind == "error")
-                    if event_kind == "error":
-                        self._notify(
-                            f"Falló el stream de «{title}»; continuaré con la cola."
+                        else:
+                            report_track_event(ended_track, "error")
+                            replay_track = None
+                        clear_current(
+                            stop_player=event_kind == "error",
                         )
+                        resumed = resume_interrupted_track()
+                        if event_kind == "error":
+                            self._notify(
+                                f"Falló el stream de «{title}»; "
+                                "volví a la canción pausada."
+                            )
+                        if not resumed:
+                            start_next()
                     else:
-                        self._notify(f"Finalizó: {title}.")
+                        if event_kind == "ended":
+                            report_track_event(
+                                ended_track,
+                                "completed",
+                                ended_track.duration,
+                            )
+                            if repeat_mode == "track":
+                                pending.appendleft(ended_track)
+                            elif repeat_mode == "playlist":
+                                pending.append(ended_track)
+                            else:
+                                if not history or history[-1] is not ended_track:
+                                    history.append(ended_track)
+                                replay_track = ended_track
+                        else:
+                            report_track_event(ended_track, "error")
+                            replay_track = None
+                        clear_current(stop_player=event_kind == "error")
+                        if event_kind == "error":
+                            self._notify(
+                                f"Falló el stream de «{title}»; "
+                                "continuaré con la cola."
+                            )
+                        else:
+                            self._notify(f"Finalizó: {title}.")
             elif action == "snapshot":
                 completed, result = value
                 elapsed_ms = (
@@ -1146,6 +1310,7 @@ class PlaybackController:
                             "thumbnail_url": current.thumbnail_url,
                             "source_id": current.source_id,
                             "source_url": current.source_url,
+                            "longform_allowed": current.longform_allowed,
                         }
                         if current is not None
                         else None
@@ -1159,6 +1324,7 @@ class PlaybackController:
                             "thumbnail_url": track.thumbnail_url,
                             "source_id": track.source_id,
                             "source_url": track.source_url,
+                            "longform_allowed": track.longform_allowed,
                         }
                         for track in pending
                     ],
@@ -1171,6 +1337,7 @@ class PlaybackController:
                             "thumbnail_url": track.thumbnail_url,
                             "source_id": track.source_id,
                             "source_url": track.source_url,
+                            "longform_allowed": track.longform_allowed,
                         }
                         for track in history
                     ],

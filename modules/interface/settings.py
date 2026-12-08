@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,26 @@ from modules.interface.theme import (
     PALETTES,
     COLOR_KEYS,
     validate_color,
+)
+
+WINDOW_GEOMETRY_DEFAULTS = {
+    "main": "900x560",
+    "interface_settings": "1050x760",
+    "music_settings": "860x690",
+    "model_settings": "620x390",
+    "music_player": "420x190",
+    "music_results": "620x420",
+}
+WINDOW_GEOMETRY_MINIMUMS = {
+    "main": (780, 560),
+    "interface_settings": (720, 500),
+    "music_settings": (720, 600),
+    "model_settings": (540, 350),
+    "music_player": (390, 180),
+    "music_results": (480, 300),
+}
+_WINDOW_GEOMETRY_PATTERN = re.compile(
+    r"^([0-9]{1,5})x([0-9]{1,5})(?:([+-][0-9]{1,6})([+-][0-9]{1,6}))?$"
 )
 
 
@@ -37,7 +58,48 @@ def default_settings() -> dict[str, Any]:
         "on_primary_auto": True,
         "scroll_on_user_message": True,
         "scroll_during_thania_response": True,
+        "window_geometries": {},
     }
+
+
+def parse_window_geometry(
+    value: object,
+) -> tuple[int, int, str | None, str | None]:
+    """Analiza una geometría Tk segura: tamaño y, opcionalmente, posición."""
+    if not isinstance(value, str):
+        raise ValueError("La geometría de ventana debe ser texto")
+    match = _WINDOW_GEOMETRY_PATTERN.fullmatch(value)
+    if match is None:
+        raise ValueError("El formato de geometría de ventana no es válido")
+    return (
+        int(match.group(1)),
+        int(match.group(2)),
+        match.group(3),
+        match.group(4),
+    )
+
+
+def _validate_window_geometries(value: object) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise ValueError("'window_geometries' debe ser un objeto")
+    geometries: dict[str, str] = {}
+    for key, geometry in value.items():
+        if not isinstance(key, str) or key not in WINDOW_GEOMETRY_DEFAULTS:
+            raise ValueError(f"Ventana no reconocida: {key}")
+        width, height, x, y = parse_window_geometry(geometry)
+        minimum_width, minimum_height = WINDOW_GEOMETRY_MINIMUMS[key]
+        if width < 100 or height < 100 or width > 20000 or height > 20000:
+            raise ValueError(f"El tamaño guardado para '{key}' no es válido")
+        if any(
+            offset is not None and abs(int(offset)) > 100000
+            for offset in (x, y)
+        ):
+            raise ValueError(f"La posición guardada para '{key}' no es válida")
+        width = max(width, minimum_width)
+        height = max(height, minimum_height)
+        offsets = f"{x}{y}" if x is not None and y is not None else ""
+        geometries[key] = f"{width}x{height}{offsets}"
+    return geometries
 
 
 def validate_settings(value: object) -> dict[str, Any]:
@@ -164,6 +226,10 @@ def validate_settings(value: object) -> dict[str, Any]:
     if not isinstance(scroll_during_thania_response, bool):
         raise ValueError("'scroll_during_thania_response' debe ser booleano")
 
+    window_geometries = _validate_window_geometries(
+        value.get("window_geometries", defaults["window_geometries"])
+    )
+
     return {
         "palette": palette,
         "colors": colors,
@@ -177,6 +243,7 @@ def validate_settings(value: object) -> dict[str, Any]:
         "on_primary_auto": on_primary_auto,
         "scroll_on_user_message": scroll_on_user_message,
         "scroll_during_thania_response": scroll_during_thania_response,
+        "window_geometries": window_geometries,
     }
 
 

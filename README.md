@@ -27,6 +27,7 @@ Actualmente disponible:
 - Ajuste automático de la extensión de las respuestas.
 - Nuevas conversaciones y cancelación de la generación.
 - Copiado del historial al portapapeles.
+- Ventanas redimensionables con tamaño y posición recordados por ventana.
 - Búsqueda y reproducción de música por streaming con yt-dlp y VLC, con cola,
   controles, perfiles y ajustes musicales.
 - Favoritos, preferencias, feedback e historial musical persistentes y
@@ -63,6 +64,16 @@ También permite control directo de la generación:
 - Botón **Stop** para detener una respuesta.
 - Comandos como `silencio`, `detente`, `cállate` o `stop`.
 - Comando `/persona` para consultar o cambiar el estilo conversacional.
+
+### Interfaz adaptable
+
+El chat se abre inicialmente en 900 × 560 píxeles. Las ventanas guardan su
+tamaño y posición de forma independiente; **Restablecer ventanas**, en Ajustes
+de interfaz, devuelve los valores predeterminados. El panel de Ajustes de
+interfaz reorganiza sus secciones al estrechar la ventana y permite desplazarse
+por el contenido. Las pestañas de Ajustes de música también tienen
+desplazamiento y la ventana mantiene un tamaño mínimo de 720 × 600 para que sus
+controles sigan accesibles.
 
 ### Empleo
 
@@ -109,15 +120,15 @@ se procesan en el módulo musical en vez de enviarse al chat general. La mezcla
 personalizada usa los gustos y el historial del perfil activo, evita señales
 negativas y recientes según los ajustes, y puede diversificar artistas. Las
 recopilaciones largas identificadas como mix, medley o compilación se omiten en
-búsquedas normales; para escucharlas hay que pedirlas explícitamente.
+búsquedas normales; para escucharlas hay que pedirlas explícitamente. También
+puedes dar instrucciones como «no recomiendes esta canción» o «no pongas más a
+[artista]» para ajustar lo que se recomienda.
 
-Desde la barra lateral puedes abrir **Cola de música** y **Reproductor de
-música**. El reproductor compacto ofrece controles, progreso, volumen,
-favorito y perfil activo. En **Ajustes de interfaz**, el botón **Abrir
-configuración de música** abre el panel musical, donde puedes configurar la
-mezcla, la diversidad de artistas, el feedback, las sesiones y otras reglas;
-también incluye controles de reproducción, cola e historial, perfiles y
-biblioteca musical.
+Desde la barra lateral, **Ajustes de música** —debajo de **Ajustes de
+interfaz**— abre el panel de reproducción, cola e historial, perfiles,
+preferencias, sesiones y biblioteca musical. El botón del reproductor en ese
+panel alterna entre abrir y cerrar el reproductor flotante compacto, que ofrece
+controles, progreso, volumen, favorito y perfil activo.
 
 Los perfiles musicales son locales y separados: cada uno tiene sus propios
 favoritos, preferencias, feedback, bloqueos e historial. El historial conserva
@@ -127,6 +138,9 @@ reproduce ni agrega canciones a la cola. También puedes consultar las canciones
 guardadas de un perfil sin activarlo. La canción actual, su posición, la cola y
 el modo de reproducción se guardan al cerrar; el audio no se inicia
 automáticamente al abrir la aplicación, y la sesión se restaura al pedir música.
+Pregunta «háblame un poco de mis gustos musicales» para recibir un resumen
+conversacional de los artistas, géneros y estilos registrados en el perfil
+activo. Si falta información, THANIA lo indica en vez de inventar preferencias.
 
 Se aceptan URLs públicas de YouTube y Spotify. Las playlists de YouTube se
 pueden importar como playlists locales o como gustos de un perfil. Para Spotify

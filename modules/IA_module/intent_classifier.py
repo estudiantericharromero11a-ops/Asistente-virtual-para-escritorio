@@ -12,7 +12,8 @@ from modules.model_settings import load_model_preferences
 
 _CANDIDATO_MEDIA = re.compile(
     r"\b(?:pausa|pausar|reanuda|reanudar|continua|continuar|"
-    r"deten|detener|stop|volumen|reproduce|reproducir|pon|ponme|poner|"
+    r"deten|detener|stop|volumen|reproduce|reproducir|escucha|escuchar|"
+    r"toca|tocar|pon|ponme|poner|"
     r"coloca|colocar|busca|buscar|agrega|agregar|anade|anadir|"
     r"mete|meter|encola|encolar|cola|cancion|musica|mix|playlist|"
     r"letra|verso|fragmento)\b"
@@ -40,6 +41,12 @@ _SEPARADOR_ORDENES_MUSICALES = re.compile(
 _INICIO_ORDEN_MUSICAL = re.compile(
     rf"^\s*(?:(?:tambien|también)\s+)?"
     rf"(?:{_VERBO_ORDEN_MUSICAL})\b",
+    re.IGNORECASE,
+)
+_SALUDO_INICIAL = re.compile(
+    r"^\s*(?:(?:hola|bueno\b|buen(?:os|as)\s+"
+    r"(?:d[ií]as|tardes|noches?))\s*[,!¡]?\s*|"
+    r"thania\s*[,!:;.-]?\s*)+",
     re.IGNORECASE,
 )
 _FORMATO_INTENCION = {
@@ -73,7 +80,10 @@ _INSTRUCCIONES = (
     "letra, usa la frase literal como query y no inventes título o artista. "
     "Para pedidos por contexto, referencia, género o estado de ánimo, conserva "
     "esa descripción como query y deja track/artist vacíos salvo que el "
-    "usuario mencione explícitamente un título o artista. No inventes datos.\n"
+    "usuario mencione explícitamente un título o artista. Para una petición "
+    "genérica como «reproduce música» o «sorpréndeme», conserva query como "
+    "«música» y deja track/artist vacíos; la aplicación elegirá una mezcla "
+    "según el perfil activo. No inventes datos.\n"
     "Para pause_music, resume_music y stop_music, query, track y artist deben "
     "ser vacíos. Para set_volume, query, track y artist deben ser vacíos y "
     "level un entero entre 0 y 100 explícito en el mensaje. Usa estos campos "
@@ -98,6 +108,14 @@ _INSTRUCCIONES = (
     'JSON: {"intent":"pause_music","query":"","track":"","artist":""}\n'
     "Usuario: continúa la música\n"
     'JSON: {"intent":"resume_music","query":"","track":"","artist":""}\n'
+    "Usuario: sigue reproduciendo música fuera de la cola\n"
+    'JSON: {"intent":"resume_music","query":"","track":"","artist":""}\n'
+    "Usuario: reproduce música\n"
+    'JSON: {"intent":"play_music","query":"música","track":"","artist":""}\n'
+    "Usuario: quiero escuchar algo que me guste\n"
+    'JSON: {"intent":"play_music","query":"música","track":"","artist":""}\n'
+    "Usuario: buenos noches Thania, reproduce música\n"
+    'JSON: {"intent":"play_music","query":"música","track":"","artist":""}\n'
     "Usuario: detén la reproducción\n"
     'JSON: {"intent":"stop_music","query":"","track":"","artist":""}\n'
     "Usuario: pon el volumen al 30 por ciento\n"
@@ -188,20 +206,26 @@ def _detectar_intencion_media(
     if _CANDIDATO_MEDIA.search(normalizado) is None:
         return None
 
-    solicitud_cola = _ORDEN_ENCOLAR.search(texto)
+    texto_sin_saludo = _SALUDO_INICIAL.sub("", texto, count=1).strip()
+    solicitud_cola = _ORDEN_ENCOLAR.search(texto_sin_saludo)
     if solicitud_cola is not None:
         texto_clasificacion = solicitud_cola.group(1).strip()
+        texto_para_modelo = texto_clasificacion
     else:
+        mensaje_limpio = texto_sin_saludo or texto
         texto_clasificacion = _INICIO_ORDEN_MUSICAL.sub(
-            "", texto, count=1
+            "", mensaje_limpio, count=1
         ).strip()
         if not texto_clasificacion:
-            texto_clasificacion = texto
+            texto_clasificacion = mensaje_limpio
+        texto_para_modelo = (
+            texto_clasificacion if force_source_query else mensaje_limpio
+        )
     resultado = chat_ollama(
         model=model or load_model_preferences().classification_model,
         messages=[
             {"role": "system", "content": _INSTRUCCIONES},
-            {"role": "user", "content": texto_clasificacion},
+            {"role": "user", "content": texto_para_modelo},
         ],
         format=_FORMATO_INTENCION,
         options={"temperature": 0, "num_predict": 120, "num_ctx": 2048},
@@ -242,10 +266,19 @@ def _detectar_intencion_media(
             consulta = texto_clasificacion
         elif track or artist:
             consulta = " ".join(part for part in (track, artist) if part)
+        else:
+            consulta = _SALUDO_INICIAL.sub("", consulta, count=1).strip()
+            consulta = _INICIO_ORDEN_MUSICAL.sub(
+                "", consulta, count=1
+            ).strip()
+            if not consulta:
+                consulta = texto_clasificacion
         if not consulta:
             raise ValueError("La búsqueda musical debe incluir título o artista")
-    elif consulta or track or artist:
-        raise ValueError("Los controles multimedia no deben incluir una consulta")
+    else:
+        consulta = ""
+        track = ""
+        artist = ""
     level = datos.get("level")
     if accion == "set_volume":
         if (

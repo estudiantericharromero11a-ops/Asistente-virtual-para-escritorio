@@ -2,6 +2,17 @@
 
 from .models import MusicCommand
 
+_ENTITY_TYPE_ALIASES = {
+    "artist": "artist",
+    "artista": "artist",
+    "song": "song",
+    "cancion": "song",
+    "canción": "song",
+    "genre": "genre",
+    "genero": "genre",
+    "género": "genre",
+}
+
 
 def parse_music_command(text: str) -> MusicCommand | None:
     """Interpreta comandos musicales conocidos sin consumir otros slash commands."""
@@ -87,6 +98,24 @@ def parse_music_command(text: str) -> MusicCommand | None:
         operation, _, remainder = argument.partition(" ")
         normalized_operation = operation.casefold()
         remainder = remainder.strip()
+        if normalized_operation in ("block", "bloquear", "ban"):
+            entity_type, separator, value = remainder.partition(" -- ")
+            normalized_type = _ENTITY_TYPE_ALIASES.get(entity_type.casefold())
+            if separator and normalized_type and value.strip():
+                return MusicCommand(
+                    "music_block",
+                    argument=value.strip(),
+                    mode=normalized_type,
+                )
+        if normalized_operation in ("unblock", "desbloquear", "unban"):
+            entity_type, separator, value = remainder.partition(" -- ")
+            normalized_type = _ENTITY_TYPE_ALIASES.get(entity_type.casefold())
+            if separator and normalized_type and value.strip():
+                return MusicCommand(
+                    "music_unblock",
+                    argument=value.strip(),
+                    mode=normalized_type,
+                )
         if normalized_operation in ("session", "sesion"):
             session_operation, _, source = remainder.partition(" ")
             session_operation = session_operation.casefold()
@@ -165,12 +194,41 @@ def parse_music_command(text: str) -> MusicCommand | None:
                 and profile_name
             ):
                 return MusicCommand("profile_use", name=profile_name)
+            if (
+                profile_operation
+                in ("delete", "remove", "eliminar", "borrar", "quitar")
+                and profile_name
+            ):
+                return MusicCommand("profile_delete", name=profile_name)
             if not remainder:
                 return MusicCommand("profile_list")
         if normalized_operation in ("history", "historial"):
             limit = remainder if remainder else "20"
             if limit.isdecimal():
                 return MusicCommand("history_list", limit)
+        if normalized_operation in ("blocks", "blocked", "bloqueos", "bloqueados"):
+            entity_types = {
+                "artist": "artist",
+                "artists": "artist",
+                "artista": "artist",
+                "artistas": "artist",
+                "song": "song",
+                "songs": "song",
+                "cancion": "song",
+                "canciones": "song",
+                "genre": "genre",
+                "genres": "genre",
+                "genero": "genre",
+                "generos": "genre",
+                "género": "genre",
+                "géneros": "genre",
+                "canción": "song",
+            }
+            if not remainder or remainder.casefold() in ("all", "todos", "todas"):
+                return MusicCommand("blocked_list")
+            entity_type = entity_types.get(remainder.casefold())
+            if entity_type is not None:
+                return MusicCommand("blocked_list", mode=entity_type)
 
     if normalized_command in ("/favorite", "/favorito"):
         if not argument:

@@ -103,6 +103,87 @@ class MemoryChatIntegrationTests(unittest.TestCase):
         self.assertIn("/persona <estilo>", system_prompt)
 
     @patch("modules.IA_module.chat_context.chat_ollama")
+    def test_message_drafts_are_generated_and_refined_by_the_ai(
+        self,
+        chat_ollama: Mock,
+    ) -> None:
+        first_draft = (
+            "No puedo enviarlo desde aquí, pero puedes decirle: "
+            "¡Hola, Fram! Te mando un saludo con mucho cariño."
+        )
+        revised_draft = (
+            "¡Hola, Fram! ¿Cómo va tu noche? Te mando un saludo lleno de "
+            "buena energía de parte de THANIA."
+        )
+        chat_ollama.side_effect = [
+            iter([{"message": {"content": first_draft}}]),
+            iter([{"message": {"content": revised_draft}}]),
+        ]
+        context = ContextoChat()
+        module = IAModule()
+        module._contexto = context
+        events = []
+        with patch(
+            "modules.IA_module.adapter.detectar_intenciones_media",
+            return_value=(),
+        ):
+            first_response = module.handle(
+                ModuleRequest(
+                    "chat",
+                    {
+                        "text": (
+                            "Thania, estoy con Fram, una amiga, mandale un "
+                            "saludo de tu parte."
+                        )
+                    },
+                ),
+                emit=events.append,
+            )
+            revised_response = module.handle(
+                ModuleRequest(
+                    "chat",
+                    {
+                        "text": (
+                            "Pero mandale un mensaje más animado "
+                            "preguntándole algo."
+                        )
+                    },
+                ),
+                emit=events.append,
+            )
+
+        self.assertEqual(first_response.payload["text"], first_draft)
+        self.assertEqual(revised_response.payload["text"], revised_draft)
+        self.assertEqual(events[-1].payload["text"], revised_draft)
+        self.assertEqual(chat_ollama.call_count, 2)
+        second_prompt = chat_ollama.call_args_list[1].kwargs["messages"]
+        self.assertEqual(second_prompt[0]["role"], "system")
+        self.assertIn("redacta enseguida un texto", second_prompt[0]["content"])
+        self.assertIn("Responde con contenido original", second_prompt[0]["content"])
+        self.assertIn(
+            {"role": "assistant", "content": first_draft},
+            second_prompt,
+        )
+        self.assertEqual(
+            second_prompt[-1]["content"],
+            "Pero mandale un mensaje más animado preguntándole algo.",
+        )
+
+    def test_unsupported_external_action_is_not_recorded_as_success(self) -> None:
+        context = ContextoChat()
+
+        context.registrar_accion_externa(
+            "Mándale un saludo a Fram",
+            "send_message",
+            "Fram",
+        )
+
+        self.assertIn(
+            "No se ejecutó la acción send_message",
+            context.historial[-1]["content"],
+        )
+
+    @patch("modules.IA_module.chat_context.chat_ollama")
     def test_chat_uses_the_selected_conversation_model(
         self,
         chat_ollama: Mock,

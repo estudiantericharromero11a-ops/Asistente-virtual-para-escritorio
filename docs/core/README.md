@@ -72,9 +72,11 @@ para mantenerlo breve.
 
 La API es síncrona: `start`, `handle`, `stop`, los enrutadores y los callbacks
 de eventos se ejecutan en el hilo que realiza la llamada. Core usa temporizadores
-para descargar módulos inactivos y bloqueos para coordinar transiciones; no
-serializa llamadas simultáneas a `handle`. Cada módulo debe sincronizar su
-propio estado cuando se use desde varios hilos.
+para descargar módulos inactivos y bloqueos para coordinar transiciones; el
+cierre espera a que terminen los despachos síncronos activos, pero no serializa
+llamadas simultáneas a `handle`. Cada módulo debe sincronizar su propio estado
+cuando se use desde varios hilos y liberar su trabajo en segundo plano desde
+`stop()`.
 
 Los eventos emitidos durante `handle` se entregan inmediatamente al callback
 `emit`. Si no se proporciona callback, se cuentan pero no se entregan a ningún

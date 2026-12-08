@@ -240,6 +240,76 @@ class MusicLibrary:
                 raise
         return profile
 
+    def delete_profile(self, name: str) -> MusicProfile:
+        profile_name = _validate_text(name, "El nombre del perfil", 80)
+        with self._lock:
+            connection = self._require_connection()
+            try:
+                row = connection.execute(
+                    """
+                    SELECT id, name
+                    FROM music_profiles
+                    WHERE name = ? COLLATE NOCASE
+                    """,
+                    (profile_name,),
+                ).fetchone()
+                if row is None:
+                    raise LookupError(
+                        f"No existe el perfil «{profile_name}»."
+                    )
+
+                profile = MusicProfile(id=int(row[0]), name=str(row[1]))
+                profile_count = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM music_profiles"
+                    ).fetchone()[0]
+                )
+                if profile_count <= 1:
+                    raise ValueError(
+                        "No puedes eliminar el único perfil musical. "
+                        "Crea otro perfil antes."
+                    )
+
+                if self._active_profile_id(connection) == profile.id:
+                    fallback = connection.execute(
+                        """
+                        SELECT id FROM music_profiles
+                        WHERE id != ?
+                        ORDER BY
+                            CASE WHEN name = 'Predeterminado' COLLATE NOCASE
+                                THEN 0 ELSE 1 END,
+                            name COLLATE NOCASE
+                        LIMIT 1
+                        """,
+                        (profile.id,),
+                    ).fetchone()
+                    if fallback is None:
+                        raise RuntimeError(
+                            "No se encontró otro perfil para activar."
+                        )
+                    connection.execute(
+                        """
+                        UPDATE music_settings
+                        SET value = ?
+                        WHERE key = 'active_profile_id'
+                        """,
+                        (str(fallback[0]),),
+                    )
+
+                cursor = connection.execute(
+                    "DELETE FROM music_profiles WHERE id = ?",
+                    (profile.id,),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        f"No se pudo eliminar el perfil «{profile.name}»."
+                    )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return profile
+
     def set_preference(self, category: str, value: str) -> bool:
         normalized_category = _validate_category(category)
         preference = _validate_text(value, "La preferencia musical", 240)
@@ -550,13 +620,19 @@ class MusicLibrary:
             exact = [
                 row
                 for row in favorites
-                if requested in (str(row[2]).casefold(), str(row[5]).casefold())
+                if requested
+                in (
+                    str(row[2]).casefold(),
+                    str(row[5]).casefold(),
+                    f"{row[2]} — {row[3]}".casefold(),
+                )
             ]
             matches = exact or [
                 row
                 for row in favorites
                 if requested in str(row[2]).casefold()
                 or requested in str(row[5]).casefold()
+                or requested in f"{row[2]} — {row[3]}".casefold()
             ]
             if not matches:
                 raise LookupError(f"No encontré «{query.strip()}» entre favoritos.")

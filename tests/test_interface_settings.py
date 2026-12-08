@@ -5,6 +5,7 @@ import queue
 import re
 import struct
 import tempfile
+import tkinter as tk
 import unittest
 from ctypes import wintypes
 from io import BytesIO
@@ -41,9 +42,501 @@ from modules.interface.theme import (
     correct_contrast_color,
     darken_color,
 )
+from modules.interface.window_geometry import WindowGeometryManager
+
+
+class _GeometryWindow:
+    def __init__(self) -> None:
+        self.geometry_value = ""
+        self.handlers: dict[str, object] = {}
+        self.minimum_size: tuple[int, int] | None = None
+
+    def minsize(self, width: int, height: int) -> None:
+        self.minimum_size = (width, height)
+
+    def geometry(self, value: str | None = None) -> str:
+        if value is not None:
+            self.geometry_value = value
+        return self.geometry_value
+
+    def bind(self, event_name: str, callback: object, add: str) -> None:
+        self.handlers[event_name] = callback
+
+    def winfo_exists(self) -> bool:
+        return True
+
+    def winfo_screenwidth(self) -> int:
+        return 1365
+
+    def winfo_screenheight(self) -> int:
+        return 768
 
 
 class InterfaceSettingsTests(unittest.TestCase):
+    def test_music_settings_queue_includes_current_track_and_upcoming_tracks(self) -> None:
+        tree = Mock()
+        tree.selection.return_value = []
+        tree.get_children.return_value = []
+
+        MusicSettingsDialog._populate_track_tree(
+            tree,
+            [{"title": "Siguiente", "artist": "Otro"}],
+            "queue",
+            current_track={
+                "title": "Actual",
+                "artist": "Artista",
+                "genre": "Pop",
+            },
+        )
+
+        self.assertEqual(
+            [entry.kwargs["iid"] for entry in tree.insert.call_args_list],
+            ["now-playing", "queue-0"],
+        )
+        self.assertEqual(
+            tree.insert.call_args_list[0].kwargs["values"],
+            ("▶ Actual", "Artista", "Pop"),
+        )
+
+    def test_music_settings_state_adds_now_playing_to_activity_once(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._state_text = Mock()
+        dialog._queue_current = Mock()
+        dialog._queue_tree = Mock()
+        dialog._history_tree = Mock()
+        dialog._queue_tree.selection.return_value = []
+        dialog._queue_tree.get_children.return_value = []
+        dialog._history_tree.selection.return_value = []
+        dialog._history_tree.get_children.return_value = []
+        dialog._volume_value = Mock()
+        dialog._volume_label = Mock()
+        dialog._repeat_mode = Mock()
+        dialog._shuffle = Mock()
+        dialog.add_activity = Mock()
+        state = {
+            "title": "Canción",
+            "artist": "Artista",
+            "current_track": {"title": "Canción", "artist": "Artista"},
+            "queued_tracks": [],
+            "history_tracks": [],
+            "active": True,
+            "paused": False,
+            "volume": 70,
+            "repeat_mode": "off",
+            "shuffle": False,
+        }
+
+        dialog._render_state(state)
+        dialog._render_state(state)
+
+        dialog.add_activity.assert_called_once_with(
+            "Reproduciendo: Canción — Artista"
+        )
+
+    def test_music_settings_player_button_reflects_visibility(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._player_button = Mock()
+        dialog._is_player_visible = Mock(return_value=True)
+
+        dialog._update_player_button()
+
+        dialog._player_button.configure.assert_called_once_with(
+            text="Cerrar reproductor de música"
+        )
+
+        dialog._is_player_visible.return_value = False
+        dialog._update_player_button()
+
+        self.assertEqual(
+            dialog._player_button.configure.call_args.kwargs["text"],
+            "Abrir reproductor de música",
+        )
+
+    def test_music_settings_selected_tab_uses_readable_text_color(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._frames = []
+        dialog._scrollable_canvases = []
+        dialog._labels = []
+        dialog._buttons = []
+        entry = Mock()
+        dialog._entries = [entry]
+        dialog._checkbuttons = []
+        dialog._spinboxes = []
+        dialog._colors = {}
+        dialog._font_family = "Arial"
+        dialog._font_scale = 1.0
+        dialog._font_style = "Normal"
+        dialog.window = Mock()
+        dialog.window.winfo_exists.return_value = True
+        dialog.output = Mock()
+        dialog._result_output = None
+        dialog._volume_scale = Mock()
+        style = Mock()
+
+        with patch(
+            "modules.interface.music_settings_dialog.ttk.Style",
+            return_value=style,
+        ):
+            dialog.apply_theme(DEFAULT_COLORS)
+
+        style.map.assert_any_call(
+            "Music.TNotebook.Tab",
+            background=[("selected", DEFAULT_COLORS["surface_alt"])],
+            foreground=[("selected", DEFAULT_COLORS["text"])],
+        )
+        entry_options = entry.configure.call_args.kwargs
+        self.assertEqual(entry_options["bg"], DEFAULT_COLORS["surface_alt"])
+        self.assertEqual(
+            entry_options["highlightbackground"],
+            DEFAULT_COLORS["border"],
+        )
+        self.assertEqual(
+            entry_options["highlightcolor"],
+            DEFAULT_COLORS["primary"],
+        )
+
+    def test_music_settings_scrollable_tab_connects_its_scrollbar(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._frames = []
+        dialog._colors = {"background": DEFAULT_COLORS["background"]}
+        dialog._scrollable_canvases = []
+        dialog.notebook = Mock()
+        frame = Mock()
+        content = Mock()
+        canvas = Mock()
+        scrollbar = Mock()
+
+        with (
+            patch(
+                "modules.interface.music_settings_dialog.tk.Frame",
+                side_effect=(frame, content),
+            ),
+            patch(
+                "modules.interface.music_settings_dialog.tk.Canvas",
+                return_value=canvas,
+            ),
+            patch(
+                "modules.interface.music_settings_dialog.ttk.Scrollbar",
+                return_value=scrollbar,
+            ),
+        ):
+            tab_content = dialog._tab("Biblioteca", scrollable=True)
+
+        self.assertIs(tab_content, content)
+        canvas.configure.assert_called_once_with(yscrollcommand=scrollbar.set)
+        self.assertEqual(dialog._scrollable_canvases, [canvas])
+        scrollbar.pack.assert_called_once_with(side=tk.RIGHT, fill=tk.Y)
+
+    def test_music_policy_tabs_are_scrollable(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._tab = Mock(return_value=Mock())
+        dialog._section = Mock(return_value=Mock())
+        dialog._frame = Mock(return_value=Mock())
+        dialog._label = Mock(return_value=Mock())
+        dialog._entry = Mock(return_value=Mock())
+        dialog._policy_integer = Mock()
+        dialog._policy_boolean = Mock()
+
+        dialog._build_policy_tabs()
+
+        self.assertEqual(
+            dialog._tab.call_args_list,
+            [
+                call("Mezcla", scrollable=True),
+                call("Feedback", scrollable=True),
+                call("Sesión y cola", scrollable=True),
+            ],
+        )
+
+    def test_music_queue_and_session_tabs_are_scrollable(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._tab = Mock(return_value=Mock())
+        dialog._section = Mock(return_value=Mock())
+        dialog._frame = Mock(return_value=Mock())
+        dialog._label = Mock(return_value=Mock())
+        dialog._entry = Mock(return_value=Mock())
+        dialog._button = Mock(return_value=Mock())
+        dialog._build_track_tree = Mock()
+
+        with patch(
+            "modules.interface.music_settings_dialog.tk.StringVar",
+            return_value=Mock(),
+        ):
+            dialog._build_queue_tab()
+        self.assertEqual(
+            dialog._tab.call_args,
+            call("Cola e historial", scrollable=True),
+        )
+
+        dialog._tab.reset_mock()
+        dialog._build_session_tab()
+        self.assertEqual(
+            dialog._tab.call_args,
+            call("Sesión", scrollable=True),
+        )
+
+    def test_music_settings_list_result_opens_a_dedicated_window(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._closed = False
+        dialog._results = queue.Queue()
+        dialog._results.put(
+            ("result", ("Gustos y preferencias", "Artista: Ana\nGénero: Pop"))
+        )
+        dialog._append_output = Mock()
+        dialog._show_result_window = Mock()
+        dialog._update_player_button = Mock()
+        dialog.window = Mock()
+
+        dialog._drain_results()
+
+        dialog._append_output.assert_called_once_with(
+            "Artista: Ana\nGénero: Pop"
+        )
+        dialog._show_result_window.assert_called_once_with(
+            "Gustos y preferencias",
+            "Artista: Ana\nGénero: Pop",
+        )
+
+    def test_music_settings_remove_favorite_uses_selected_track(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._favorites_tree = Mock()
+        dialog._favorites_tree.selection.return_value = ["favorite-0"]
+        dialog._favorites_tree.item.return_value = (
+            "Song Title",
+            "Artist Name",
+            "Pop",
+        )
+        dialog._send_command = Mock()
+        dialog._append_output = Mock()
+
+        dialog._remove_favorite()
+
+        dialog._send_command.assert_called_once_with(
+            "/favorite remove Song Title — Artist Name",
+            result_title="Quitar favorito",
+        )
+
+        dialog._favorites_tree.selection.return_value = []
+        dialog._remove_favorite()
+        dialog._append_output.assert_called_once_with(
+            "Selecciona la canción que quieres quitar de favoritos."
+        )
+        dialog._favorites_tree.focus_set.assert_called_once_with()
+        dialog._send_command.assert_called_once()
+
+    def test_music_settings_block_buttons_use_selected_entity_type(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._block_entry = Mock()
+        dialog._block_entry.get.return_value = "Daft Punk"
+        dialog._block_type = Mock()
+        dialog._block_type.get.return_value = "Artista"
+        dialog._blocks_tree = Mock()
+        dialog._blocks_tree.selection.return_value = ["block-0"]
+        dialog._blocks_tree.item.return_value = (
+            "Canción",
+            "One More Time",
+            "Permanente",
+        )
+        dialog._send_command = Mock()
+        dialog._append_output = Mock()
+
+        dialog._ban_music()
+        dialog._unblock_music()
+
+        self.assertEqual(
+            dialog._send_command.call_args_list,
+            [
+                call(
+                    "/music block artist -- Daft Punk",
+                    result_title="Bloqueo musical",
+                ),
+                call(
+                    "/music unblock song -- One More Time",
+                    result_title="Desbloquear música",
+                ),
+            ],
+        )
+
+    def test_music_settings_playlist_actions_use_selected_song(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._playlist_entry = Mock()
+        dialog._playlist_entry.get.return_value = ""
+        dialog._selected_playlist = "Favoritas"
+        dialog._playlist_query = Mock()
+        dialog._playlist_query.get.return_value = ""
+        dialog._playlist_query.focus_set = Mock()
+        dialog._playlist_tracks_tree = Mock()
+        dialog._playlist_tracks_tree.selection.return_value = ["playlist-track-0"]
+        dialog._playlist_tracks_tree.item.return_value = (
+            "Canción",
+            "https://music.test/song",
+        )
+        dialog._send_command = Mock()
+        dialog._append_output = Mock()
+
+        dialog._playlist_action("remove")
+
+        dialog._send_command.assert_called_once_with(
+            "/playlist remove Favoritas -- Canción"
+        )
+
+    def test_music_settings_selecting_playlist_loads_its_song_list(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._playlists_tree = Mock()
+        dialog._playlists_tree.selection.return_value = ["playlist-0"]
+        dialog._playlists_tree.item.return_value = ("Favoritas", "2")
+        dialog._playlist_entry = Mock()
+        dialog._playlist_query = Mock()
+        dialog._selected_playlist = None
+        dialog._refresh_library_state = Mock()
+        event = SimpleNamespace(widget=dialog._playlists_tree)
+
+        dialog._select_playlist(event)
+
+        self.assertEqual(dialog._selected_playlist, "Favoritas")
+        dialog._playlist_entry.delete.assert_called_once_with(0, tk.END)
+        dialog._playlist_entry.insert.assert_called_once_with(
+            0,
+            "Favoritas",
+        )
+        dialog._playlist_query.delete.assert_called_once_with(0, tk.END)
+        dialog._refresh_library_state.assert_called_once_with("Favoritas")
+
+    def test_music_settings_can_fill_profile_name_from_selection(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._profile_tree = Mock()
+        dialog._profile_tree.selection.return_value = ["profile-0"]
+        dialog._profile_tree.item.return_value = ("Rock", "Activo")
+        dialog._profile_entry = Mock()
+        event = SimpleNamespace(widget=dialog._profile_tree)
+
+        dialog._select_profile(event)
+
+        dialog._profile_entry.delete.assert_called_once_with(0, tk.END)
+        dialog._profile_entry.insert.assert_called_once_with(0, "Rock")
+
+    def test_music_settings_deletes_only_confirmed_selected_profile(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._profile_tree = Mock()
+        dialog._profile_tree.selection.return_value = []
+        dialog._append_output = Mock()
+        dialog._send_command = Mock()
+        dialog.window = Mock()
+
+        dialog._delete_selected_profile()
+
+        dialog._append_output.assert_called_once_with(
+            "Selecciona el perfil que quieres eliminar."
+        )
+        dialog._profile_tree.focus_set.assert_called_once_with()
+        dialog._send_command.assert_not_called()
+
+        dialog._profile_tree.selection.return_value = ["profile-0"]
+        dialog._profile_tree.item.return_value = ("Ana Doe", "Activo")
+        with patch(
+            "modules.interface.music_settings_dialog.messagebox.askyesno",
+            return_value=False,
+        ) as confirm:
+            dialog._delete_selected_profile()
+
+        confirm.assert_called_once()
+        dialog._send_command.assert_not_called()
+
+        with patch(
+            "modules.interface.music_settings_dialog.messagebox.askyesno",
+            return_value=True,
+        ):
+            dialog._delete_selected_profile()
+
+        dialog._send_command.assert_called_once_with(
+            "/music profile delete Ana Doe",
+            result_title="Eliminar perfil musical",
+        )
+
+    def test_music_settings_imports_youtube_url_from_visible_field(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._playlist_url = Mock()
+        dialog._playlist_url.get.return_value = (
+            "https://www.youtube.com/playlist?list=PL123"
+        )
+        dialog._send_command = Mock()
+        dialog._append_output = Mock()
+
+        dialog._import_playlist()
+
+        dialog._send_command.assert_called_once_with(
+            "/playlist import https://www.youtube.com/playlist?list=PL123"
+        )
+
+    def test_music_player_visibility_checks_if_window_is_viewable(self) -> None:
+        ui = object.__new__(ChatUI)
+        player_window = Mock()
+        player_window.winfo_exists.return_value = True
+        player_window.winfo_viewable.return_value = True
+        ui._dialogo_musica = SimpleNamespace(window=player_window)
+
+        self.assertTrue(ui._reproductor_musica_visible())
+
+        player_window.winfo_viewable.return_value = False
+        self.assertFalse(ui._reproductor_musica_visible())
+
+    def test_artist_block_icon_reuses_image_when_appearance_is_unchanged(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog._artist_block_icon = Mock()
+        dialog._artist_block_image = None
+        dialog._artist_block_image_item = None
+        dialog._artist_block_colors = None
+        dialog._track_artist = "Artista"
+        dialog._active = True
+        dialog._colors = {
+            "text": DEFAULT_COLORS["text"],
+            "muted": DEFAULT_COLORS["muted"],
+            "surface_alt": DEFAULT_COLORS["surface_alt"],
+        }
+        dialog.window = Mock()
+
+        with patch(
+            "modules.interface.music_player_dialog.ImageTk.PhotoImage",
+            return_value=object(),
+        ):
+            dialog._draw_artist_block_icon()
+            dialog._draw_artist_block_icon()
+
+        dialog._artist_block_icon.create_image.assert_called_once()
+        dialog._artist_block_icon.itemconfigure.assert_not_called()
+        dialog._artist_block_icon.delete.assert_not_called()
+
+    def test_player_pause_toggle_updates_state_before_sending(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog._active = True
+        dialog._paused = True
+        dialog.pause_button = Mock()
+        dialog._send_command = Mock()
+
+        dialog._toggle_pause()
+
+        dialog._send_command.assert_called_once_with("/resume")
+        dialog.pause_button.configure.assert_called_once_with(
+            text="||",
+            state=tk.NORMAL,
+        )
+
+    def test_player_replay_switches_to_playing_button_immediately(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog._active = False
+        dialog._paused = True
+        dialog.pause_button = Mock()
+        dialog._send_command = Mock()
+
+        dialog._replay_last()
+
+        dialog._send_command.assert_called_once_with("/replay")
+        dialog.pause_button.configure.assert_called_once_with(
+            text="||",
+            command=dialog._toggle_pause,
+            state=tk.NORMAL,
+        )
+
     def test_music_player_visibility_button_toggles_the_existing_dialog(self) -> None:
         ui = object.__new__(ChatUI)
         ui._dialogo_musica = Mock()
@@ -108,7 +601,9 @@ class InterfaceSettingsTests(unittest.TestCase):
         dialog.duration_label = Mock()
         dialog._duration = 120.0
         dialog._track_title = "Canción"
+        dialog._track_artist = "Artista"
         dialog._active = True
+        dialog._draw_artist_block_icon = Mock()
         dialog._pending_seek = None
         dialog._seek_track_title = None
         dialog._seek_after = None
@@ -117,6 +612,7 @@ class InterfaceSettingsTests(unittest.TestCase):
         dialog._draw_volume = Mock()
         state = {
             "title": "Canción",
+            "artist": "Artista",
             "duration": 120,
             "elapsed": 30,
             "active": True,
@@ -158,6 +654,7 @@ class InterfaceSettingsTests(unittest.TestCase):
             dialog.pause_button.configure.call_args.kwargs["command"],
             dialog._replay_last,
         )
+        dialog._draw_artist_block_icon.assert_called_once_with()
 
     def test_music_repeat_button_cycles_track_playlist_and_off_modes(self) -> None:
         dialog = object.__new__(MusicPlayerDialog)
@@ -641,6 +1138,10 @@ class InterfaceSettingsTests(unittest.TestCase):
         settings["font_family"] = "Arial"
         settings["font_scale"] = 1.25
         settings["font_style"] = "Cursiva"
+        settings["window_geometries"] = {
+            "main": "920x580+120+60",
+            "music_settings": "900x700+180+40",
+        }
         settings["music_player_corner_scale"] = 1
         settings["music_player_always_on_top"] = False
         settings["music_player_position"] = {"x": 275, "y": 410}
@@ -660,6 +1161,13 @@ class InterfaceSettingsTests(unittest.TestCase):
         self.assertEqual(loaded["font_family"], "Arial")
         self.assertEqual(loaded["font_scale"], 1.25)
         self.assertEqual(loaded["font_style"], "Cursiva")
+        self.assertEqual(
+            loaded["window_geometries"],
+            {
+                "main": "920x580+120+60",
+                "music_settings": "900x700+180+40",
+            },
+        )
         self.assertEqual(loaded["music_player_corner_scale"], 1)
         self.assertFalse(loaded["music_player_always_on_top"])
         self.assertEqual(
@@ -715,6 +1223,109 @@ class InterfaceSettingsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "music_player_position"):
                     validate_settings(settings)
 
+    def test_window_geometries_reject_unknown_or_unusable_values(self) -> None:
+        for key, geometry in (
+            ("unknown", "900x600+0+0"),
+            ("main", "20x10+0+0"),
+            ("main", "not-a-geometry"),
+        ):
+            settings = default_settings()
+            settings["window_geometries"] = {key: geometry}
+            with self.subTest(key=key, geometry=geometry):
+                with self.assertRaises(ValueError):
+                    validate_settings(settings)
+
+    def test_window_geometries_clamp_older_saved_sizes_to_new_minimums(
+        self,
+    ) -> None:
+        settings = default_settings()
+        settings["window_geometries"] = {
+            "interface_settings": "900x650+20+30",
+            "music_settings": "720x580+10+15",
+        }
+
+        normalized = validate_settings(settings)
+
+        self.assertEqual(
+            normalized["window_geometries"],
+            {
+                "interface_settings": "900x650+20+30",
+                "music_settings": "720x600+10+15",
+            },
+        )
+
+    def test_window_geometry_manager_restores_saves_and_resets_geometries(
+        self,
+    ) -> None:
+        settings = default_settings()
+        settings["window_geometries"] = {
+            "main": "1100x700+400+100",
+        }
+        on_change = Mock()
+        manager = WindowGeometryManager(settings, on_change)
+        window = _GeometryWindow()
+
+        manager.attach(window, "main")
+
+        self.assertEqual(window.minimum_size, (780, 560))
+        self.assertEqual(window.geometry(), "1100x700+265+68")
+        configure = window.handlers["<Configure>"]
+        self.assertTrue(callable(configure))
+        configure(SimpleNamespace(widget=window))
+        self.assertEqual(
+            settings["window_geometries"]["main"],
+            "1100x700+265+68",
+        )
+
+        window.geometry("1000x600+200+70")
+        configure(SimpleNamespace(widget=window))
+        self.assertEqual(
+            settings["window_geometries"]["main"],
+            "1000x600+200+70",
+        )
+        self.assertEqual(on_change.call_count, 2)
+
+        manager.reset_all()
+
+        self.assertEqual(settings["window_geometries"], {})
+        self.assertEqual(window.geometry(), "900x560+232+104")
+        self.assertEqual(on_change.call_count, 3)
+
+    def test_interface_settings_panels_switch_between_stacked_and_columns(
+        self,
+    ) -> None:
+        ui = object.__new__(ChatUI)
+        ui._canvas_ajustes = Mock()
+        ui._paneles_ajustes = Mock()
+        ui._ventana_paneles_ajustes = 1
+        ui._panel_ajustes_izquierdo = Mock()
+        ui._panel_ajustes_derecho = Mock()
+        ui._modo_apilado_ajustes = None
+
+        ui._adaptar_paneles_ajustes(
+            SimpleNamespace(widget=ui._canvas_ajustes, width=800)
+        )
+
+        ui._canvas_ajustes.itemconfigure.assert_called_with(1, width=800)
+        ui._panel_ajustes_izquierdo.pack.assert_called_with(
+            fill=tk.X,
+            pady=(0, 14),
+        )
+        self.assertTrue(ui._modo_apilado_ajustes)
+
+        ui._adaptar_paneles_ajustes(
+            SimpleNamespace(widget=ui._canvas_ajustes, width=1100)
+        )
+
+        ui._canvas_ajustes.itemconfigure.assert_called_with(1, width=1100)
+        ui._panel_ajustes_izquierdo.pack.assert_called_with(
+            side=tk.LEFT,
+            fill=tk.Y,
+            padx=(0, 14),
+        )
+        ui._panel_ajustes_izquierdo.configure.assert_called_with(width=418)
+        self.assertFalse(ui._modo_apilado_ajustes)
+
     def test_existing_settings_receive_music_corner_scale_default(self) -> None:
         settings = default_settings()
         settings.pop("music_player_corner_scale")
@@ -759,6 +1370,14 @@ class InterfaceSettingsTests(unittest.TestCase):
 
         self.assertTrue(normalized["scroll_on_user_message"])
         self.assertTrue(normalized["scroll_during_thania_response"])
+
+    def test_existing_settings_receive_window_geometry_defaults(self) -> None:
+        settings = default_settings()
+        settings.pop("window_geometries")
+
+        normalized = validate_settings(settings)
+
+        self.assertEqual(normalized["window_geometries"], {})
 
     def test_scroll_preferences_must_be_boolean(self) -> None:
         for preference in (
@@ -1028,8 +1647,12 @@ class InterfaceSettingsTests(unittest.TestCase):
         ui._canvas_colores = Mock()
         ui._canvas_colores.winfo_exists.return_value = True
         ui._barra_colores = Mock()
+        ui._canvas_ajustes = Mock()
+        ui._canvas_ajustes.winfo_exists.return_value = True
+        ui._barra_ajustes = Mock()
         ui._rueda_pendiente = 0
         ui._rueda_colores_pendiente = 0
+        ui._rueda_ajustes_pendiente = 0
 
         ui._rueda_del_ratón(
             Mock(
@@ -1040,11 +1663,15 @@ class InterfaceSettingsTests(unittest.TestCase):
         ui._rueda_del_ratón(
             Mock(widget=SimpleNamespace(master=ui._canvas_colores), delta=120)
         )
+        ui._rueda_del_ratón(
+            Mock(widget=SimpleNamespace(master=ui._canvas_ajustes), delta=-120)
+        )
 
         ui.canvas.yview_scroll.assert_called_once_with(3, "units")
         ui._canvas_colores.yview_scroll.assert_called_once_with(
             -3, "units"
         )
+        ui._canvas_ajustes.yview_scroll.assert_called_once_with(3, "units")
 
     def test_async_notifications_wait_until_current_response_finishes(
         self,
@@ -1076,6 +1703,28 @@ class InterfaceSettingsTests(unittest.TestCase):
             "Reproductor abierto.",
         )
         self.assertEqual(ui._notificaciones_pendientes, [])
+
+    def test_music_status_is_sent_to_the_music_activity_panel(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.cola = queue.Queue()
+        ui.root = Mock()
+        ui.ocupado = False
+        ui._dialogo_ajustes_musica = Mock()
+        ui._dialogo_ajustes_musica.window.winfo_exists.return_value = True
+        ui._agregar_mensaje = Mock()
+
+        ui.mostrar_estado_musica("Reproduciendo: Canción")
+        ui.revisar_cola()
+
+        ui._dialogo_ajustes_musica.add_activity.assert_called_once_with(
+            "Reproduciendo: Canción"
+        )
+        ui._dialogo_ajustes_musica.refresh_state.assert_called_once_with()
+        ui._agregar_mensaje.assert_not_called()
+        self.assertEqual(
+            ui._music_activity_messages,
+            ["Reproduciendo: Canción"],
+        )
 
     def test_reopening_settings_windows_brings_them_to_front(self) -> None:
         for attribute, method in (
@@ -1118,7 +1767,9 @@ class InterfaceSettingsTests(unittest.TestCase):
         ui.music_volume_setter = Mock()
         ui.music_settings_provider = Mock()
         ui.music_settings_setter = Mock()
+        ui.music_library_provider = Mock()
         ui.mostrar_reproductor_musica = Mock()
+        ui._reproductor_musica_visible = Mock(return_value=False)
 
         with patch(
             "modules.interface.music_settings_dialog.MusicSettingsDialog"
@@ -1131,13 +1782,16 @@ class InterfaceSettingsTests(unittest.TestCase):
             execute_command=ui._enviar_comando_musica_ajustes,
             set_volume=ui.music_volume_setter,
             get_settings=ui.music_settings_provider,
+            get_library_state=ui.music_library_provider,
             save_settings=ui.music_settings_setter,
             open_player=ui.mostrar_reproductor_musica,
+            is_player_visible=ui._reproductor_musica_visible,
             colors=ui.tema.colors,
             font_family=ui.preferencias["font_family"],
             font_scale=ui.preferencias["font_scale"],
             font_style=ui.preferencias["font_style"],
             on_close=ui._cerrar_ajustes_musica,
+            window_geometry_manager=None,
         )
 
     def test_reopening_music_settings_focuses_the_existing_dialog(self) -> None:
@@ -1165,6 +1819,19 @@ class InterfaceSettingsTests(unittest.TestCase):
         message = "No pude controlar la música: not initialized"
         report.assert_called_once_with(message)
         ui.mostrar_notificacion.assert_called_once_with(message)
+
+    def test_music_settings_command_status_stays_in_music_panel(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.al_enviar = Mock(
+            side_effect=lambda _command, callback: callback("Pausando música.")
+        )
+        ui.mostrar_notificacion = Mock()
+        report = Mock()
+
+        ui._enviar_comando_musica_ajustes("/pause", report)
+
+        report.assert_called_once_with("Pausando música.")
+        ui.mostrar_notificacion.assert_not_called()
 
     def test_closing_chat_closes_both_music_windows(self) -> None:
         ui = object.__new__(ChatUI)
@@ -1233,6 +1900,32 @@ class InterfaceSettingsTests(unittest.TestCase):
             ["/artist Shakira", "/play Hips Don't Lie"],
         )
 
+    def test_music_settings_can_ban_artist_song_or_genre(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._block_entry = Mock()
+        dialog._block_type = Mock()
+        dialog._send_command = Mock()
+        dialog._append_output = Mock()
+
+        dialog._block_entry.get.return_value = "Carlos Vives"
+        dialog._block_type.get.return_value = "Artista"
+        dialog._ban_music()
+        dialog._block_entry.get.return_value = "Despacito"
+        dialog._block_type.get.return_value = "Canción"
+        dialog._ban_music()
+        dialog._block_entry.get.return_value = "rock"
+        dialog._block_type.get.return_value = "Género"
+        dialog._ban_music()
+
+        self.assertEqual(
+            [call.args[0] for call in dialog._send_command.call_args_list],
+            [
+                "/music block artist -- Carlos Vives",
+                "/music block song -- Despacito",
+                "/music block genre -- rock",
+            ],
+        )
+
     def test_music_player_opens_with_router_state_and_volume_callbacks(self) -> None:
         ui = object.__new__(ChatUI)
         ui._dialogo_musica = None
@@ -1263,6 +1956,7 @@ class InterfaceSettingsTests(unittest.TestCase):
             always_on_top=ui.preferencias["music_player_always_on_top"],
             position=None,
             on_position_change=ui._guardar_posicion_reproductor_musica,
+            window_geometry_manager=None,
         )
 
     def test_music_player_corner_setting_applies_and_schedules_save(self) -> None:

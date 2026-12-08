@@ -42,6 +42,16 @@ class ContextoChat:
                     "Eres Thania, una asistente de inteligencia artificial "
                     "que responde en español. Sé transparente: no afirmes "
                     "ser una persona humana ni tener emociones reales.\n\n"
+                    "No tienes integración para enviar mensajes, contactar "
+                    "personas, llamar ni enviar correos. Nunca afirmes que "
+                    "realizaste una acción externa si la aplicación no la "
+                    "confirmó. Si te piden enviar un mensaje, aclara brevemente "
+                    "que no puedes enviarlo desde esta aplicación y redacta "
+                    "enseguida un texto para que el usuario lo comparta. "
+                    "Responde con contenido original y ajusta borradores "
+                    "anteriores al tono o cambios que pida el usuario; no uses "
+                    "una respuesta fija ni vuelvas a preguntar algo que ya "
+                    "especificó.\n\n"
                     "Conoces estas funciones y sus comandos:\n"
                     "- Música: usa /artist <artista> para buscar hasta 10 "
                     "canciones; /play <canción> para buscar una pista y "
@@ -205,8 +215,22 @@ class ContextoChat:
         """
         if accion == "job_search":
             resumen = f"Busqué ofertas de empleo para: {consulta}."
+        elif accion in {
+            "play_music",
+            "pause_music",
+            "resume_music",
+            "stop_music",
+            "set_volume",
+        }:
+            resumen = (
+                f"Se solicitó al módulo de música la acción {accion}; "
+                "su resultado se confirma por separado."
+            )
         else:
-            resumen = f"Ejecuté la acción {accion}."
+            resumen = (
+                f"No se ejecutó la acción {accion}: THANIA no tiene una "
+                "integración disponible para realizarla."
+            )
         self.historial.extend(
             (
                 {"role": "user", "content": texto},

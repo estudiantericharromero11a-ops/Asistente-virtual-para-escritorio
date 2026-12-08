@@ -21,16 +21,25 @@ class ModuleLifecycle:
         self._idle_timeout = idle_timeout
         self._started_modules: list[str] = []
         self._in_flight: dict[str, int] = {}
+        self._in_flight_threads: dict[int, int] = {}
         self._idle_timers: dict[str, threading.Timer] = {}
         self._idle_generations: dict[str, int] = {}
         self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
         self._running = False
+        self._stopping = False
 
     @property
     def running(self) -> bool:
         """Indica si el coordinador acepta solicitudes."""
         with self._lock:
-            return self._running
+            return self._running and not self._stopping
+
+    @property
+    def stopping(self) -> bool:
+        """Indica si el coordinador está cerrándose."""
+        with self._lock:
+            return self._stopping
 
     def is_started(self, module_id: str) -> bool:
         """Indica si el módulo tiene sus recursos activos."""
@@ -40,8 +49,8 @@ class ModuleLifecycle:
     def start(self) -> None:
         """Activa el coordinador sin iniciar módulos todavía."""
         with self._lock:
-            if self._running:
-                raise RuntimeError("El Core ya está iniciado")
+            if self._running or self._stopping:
+                raise RuntimeError("El Core ya está iniciado o cerrándose")
             self._running = True
         log_process(
             "core.lifecycle",
@@ -52,6 +61,8 @@ class ModuleLifecycle:
     def acquire(self, module_id: str) -> None:
         """Inicia el módulo si hace falta y registra una solicitud en curso."""
         with self._lock:
+            if self._stopping:
+                raise RuntimeError("El Core se está cerrando")
             if not self._running:
                 raise RuntimeError("El Core no está iniciado")
             self._cancel_idle_timer(module_id)
@@ -81,6 +92,10 @@ class ModuleLifecycle:
             self._in_flight[module_id] = (
                 self._in_flight.get(module_id, 0) + 1
             )
+            thread_id = threading.get_ident()
+            self._in_flight_threads[thread_id] = (
+                self._in_flight_threads.get(thread_id, 0) + 1
+            )
 
     def release(self, module_id: str) -> None:
         """Programa la descarga cuando termina la última solicitud activa."""
@@ -90,9 +105,22 @@ class ModuleLifecycle:
                 raise RuntimeError(
                     f"El módulo '{module_id}' no tiene solicitudes activas"
                 )
+            thread_id = threading.get_ident()
+            active_thread_requests = self._in_flight_threads.get(thread_id, 0)
+            if active_thread_requests < 1:
+                raise RuntimeError(
+                    "La solicitud debe liberarse desde el hilo que la inició"
+                )
+            if active_thread_requests == 1:
+                del self._in_flight_threads[thread_id]
+            else:
+                self._in_flight_threads[thread_id] = active_thread_requests - 1
             if active_requests == 1:
                 del self._in_flight[module_id]
-                if self._running:
+                if self._stopping:
+                    if not self._in_flight:
+                        self._condition.notify_all()
+                elif self._running:
                     self._schedule_idle_stop(module_id)
                 return
             self._in_flight[module_id] = active_requests - 1
@@ -173,42 +201,63 @@ class ModuleLifecycle:
             )
 
     def stop(self) -> None:
-        """Detiene los módulos activos en orden inverso."""
-        with self._lock:
-            for module_id in tuple(self._idle_timers):
-                self._cancel_idle_timer(module_id)
-            self._running = False
-
-            errores: list[Exception] = []
-            fallidos: list[str] = []
-            for module_id in reversed(self._started_modules):
-                log_process(
-                    "core.lifecycle",
-                    f"Deteniendo módulo: {module_id}",
-                    status="RUN",
+        """Drena solicitudes activas y detiene los módulos en orden inverso."""
+        with self._condition:
+            if self._in_flight_threads.get(threading.get_ident(), 0):
+                raise RuntimeError(
+                    "No se puede cerrar Core desde una solicitud activa"
                 )
-                try:
-                    self._registry.get_module(module_id).stop()
-                except Exception as error:
+            if self._stopping:
+                while self._stopping:
+                    self._condition.wait()
+                if self._started_modules:
+                    raise RuntimeError(
+                        "El cierre anterior terminó con módulos aún activos"
+                    )
+                return
+
+            self._stopping = True
+            try:
+                for module_id in tuple(self._idle_timers):
+                    self._cancel_idle_timer(module_id)
+                while self._in_flight:
+                    self._condition.wait()
+
+                self._running = False
+                errores: list[Exception] = []
+                fallidos: list[str] = []
+                for module_id in reversed(self._started_modules):
                     log_process(
                         "core.lifecycle",
-                        f"Error al detener '{module_id}': "
-                        f"{type(error).__name__}: {error}",
-                        status="ERROR",
+                        f"Deteniendo módulo: {module_id}",
+                        status="RUN",
                     )
-                    errores.append(error)
-                    fallidos.append(module_id)
-                else:
-                    log_process(
-                        "core.lifecycle",
-                        f"Módulo detenido: {module_id}",
-                        status="OK",
-                    )
+                    try:
+                        self._registry.get_module(module_id).stop()
+                    except Exception as error:
+                        log_process(
+                            "core.lifecycle",
+                            f"Error al detener '{module_id}': "
+                            f"{type(error).__name__}: {error}",
+                            status="ERROR",
+                        )
+                        errores.append(error)
+                        fallidos.append(module_id)
+                    else:
+                        log_process(
+                            "core.lifecycle",
+                            f"Módulo detenido: {module_id}",
+                            status="OK",
+                        )
 
-            self._started_modules = list(reversed(fallidos))
-            self._running = bool(self._started_modules)
-            if errores:
-                raise ExceptionGroup(
-                    "Uno o más módulos fallaron al detenerse",
-                    errores,
-                )
+                self._started_modules = list(reversed(fallidos))
+                self._running = bool(self._started_modules)
+            finally:
+                self._stopping = False
+                self._condition.notify_all()
+
+        if errores:
+            raise ExceptionGroup(
+                "Uno o más módulos fallaron al detenerse",
+                errores,
+            )

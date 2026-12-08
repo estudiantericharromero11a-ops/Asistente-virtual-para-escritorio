@@ -3,6 +3,7 @@
 import unittest
 
 from modules.music_module.library import (
+    MusicBlockEntry,
     MusicFavorite,
     MusicPreference,
     PlaybackHistoryEntry,
@@ -75,6 +76,25 @@ class MusicRecommendationTests(unittest.TestCase):
     def test_limit_is_bounded(self) -> None:
         with self.assertRaisesRegex(ValueError, "entre 1 y 10"):
             build_recommendations([], [], [], limit=0)
+
+    def test_blocked_artist_is_removed_from_recommendations(self) -> None:
+        recommendations = build_recommendations(
+            [MusicPreference("artist", "Björk")],
+            [],
+            [],
+            blocks=[
+                MusicBlockEntry(
+                    entity_type="artist",
+                    value="Björk",
+                    scope="permanent",
+                    expires_at=None,
+                    created_at="2026-01-01",
+                    phrase="no pongas más a Björk",
+                    intensity="strong",
+                )
+            ],
+        )
+        self.assertEqual(recommendations, [])
 
 
 if __name__ == "__main__":

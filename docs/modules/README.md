@@ -7,7 +7,8 @@ e interfaz.
   intención, Ollama, personalidad, memoria recuperada y política de respuesta.
 - [memory_module](memory_module/README.md): recuerdos explícitos y búsqueda
   semántica local con SQLite y Ollama.
-- [music_module](music_module/README.md): búsqueda y reproducción musical por streaming.
+- [music_module](music_module/README.md): búsqueda musical en línea,
+  reproducción local por streaming y biblioteca separada por perfiles.
 - [job_module](job_module/README.md): búsqueda, perfil local y análisis de
   ofertas con Ollama. Está temporalmente desactivado en la aplicación.
 - [Interfaz](interface/README.md): preferencias visuales y personalización de

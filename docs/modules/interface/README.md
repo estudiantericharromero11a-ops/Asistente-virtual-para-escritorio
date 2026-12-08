@@ -20,8 +20,16 @@ Los tokens, paletas y reglas de contraste se centralizan en
   terminar la respuesta.
 - Desplazarse por la conversación con una barra vertical más amplia o con la
   rueda del ratón y el trackpad sobre el área principal del chat. Los colores
-  personalizables se muestran en un panel dedicado a la derecha y también
-  admiten desplazamiento con la rueda.
+  personalizables se muestran en un panel dedicado y admiten desplazamiento
+  con la rueda. El panel de Ajustes de interfaz apila sus secciones al
+  estrecharse y permite recorrer verticalmente su contenido en ventanas de al
+  menos 720 × 500.
+- Abrir el chat inicialmente en 900 × 560 píxeles. El tamaño y la posición se
+  recuerdan por separado para el chat, Ajustes de interfaz, Ajustes de música,
+  Modelos de IA, el reproductor flotante y los resultados de música. Redimensiona
+  o mueve las ventanas que lo permitan; el reproductor conserva su tamaño
+  compacto. Usa **Restablecer ventanas** para volver a los valores
+  predeterminados.
 
 ## Rendimiento y límites de la interfaz
 
@@ -50,22 +58,43 @@ estima la RAM o VRAM disponible en el equipo.
 
 La sección **Música** de **Ajustes de interfaz** ofrece controles rápidos para
 pausar, reanudar, volver a la canción anterior, repetir la canción actual,
-saltar y detener la reproducción, y abre **Configuración de música**, un panel
-independiente para controlar reproducción, búsqueda y volumen; administrar
-perfiles y preferencias; revisar favoritos, historial reciente y
-recomendaciones; organizar playlists; y controlar sesiones musicales. Las
-acciones se envían al mismo enrutador del módulo musical que usa el chat y sus
-respuestas se muestran en el panel. El estado y el volumen se consultan fuera
-del hilo gráfico; el diálogo adopta la paleta y tipografía actuales de THANIA.
+saltar y detener la reproducción, y abre **Ajustes de música**. Este panel
+permite controlar la reproducción y las búsquedas; crear, seleccionar y
+eliminar perfiles; administrar preferencias; revisar favoritos, historial y
+recomendaciones; gestionar playlists locales; y controlar sesiones musicales.
+Al eliminar un perfil se borran sus datos asociados y se pide confirmación; no
+se puede borrar el último perfil.
+Las acciones se envían al mismo enrutador del módulo musical que usa el chat y
+sus respuestas se muestran en el panel. El estado y el volumen se consultan
+fuera del hilo gráfico; el diálogo adopta la paleta y tipografía actuales de
+THANIA.
 Al terminar la última canción, el botón
-central permite reproducirla otra vez. El botón **Cola de música**
-de la barra lateral muestra los temas pendientes. Las consultas se escriben en
-el chat con `/play canción` o `/queue canción`; los avisos del reproductor
-aparecen junto con la conversación. El reproductor visual es un panel flotante
+central permite reproducirla otra vez. El botón **Ajustes de música**, debajo
+de **Ajustes de interfaz** en la barra lateral, abre el panel musical completo.
+El comando `/queue` abre directamente su pestaña de cola sin imprimirla en el
+chat. Las consultas se escriben en
+el chat con `/play canción` o `/queue canción`; el chat conserva la respuesta
+inicial y los avisos continuos de búsqueda, reproducción y cola aparecen en
+**Actividad de reproducción y cola** dentro de Ajustes de música. Todas
+las pestañas musicales permiten desplazamiento vertical; la ventana conserva
+un tamaño mínimo de 720 × 600 para que los controles sigan siendo accesibles.
+La actividad también muestra la canción en reproducción aunque el panel se abra
+después de iniciar la música. La pestaña de cola incluye la canción actual
+antes de las canciones pendientes, y actualiza el estado al abrirse. El
+contenido de las pestañas muestra perfiles, preferencias, bloqueos, favoritos,
+playlists y canciones de cada playlist en listas seleccionables. Desde estas
+listas se puede activar un perfil, desbloquear un elemento, quitar un favorito
+o escoger una canción local. Las consultas de perfiles, gustos, favoritos,
+historial, recomendaciones y playlists muestran sus resultados completos en
+una ventana desplazable; también quedan registrados en la actividad. Para
+importar una playlist, pega su enlace de YouTube en el campo indicado y pulsa
+**Importar**. El
+reproductor visual es un panel flotante
 compacto, opaco y sin barra de título, situado inicialmente en la esquina
 inferior derecha. Se puede arrastrar desde la portada o las etiquetas; THANIA
 guarda la posición y la restaura al abrir el reproductor de nuevo. El botón
-**Reproductor de música** lo muestra u oculta.
+de reproducción está en **Ajustes de música** y cambia entre **Abrir
+reproductor de música** y **Cerrar reproductor de música** según su estado.
 El comando `/player hide` lo oculta sin detener la música y el botón permite
 mostrarlo otra vez. Adopta la portada de la canción y genera una paleta oscura
 con sus colores, conservando la tipografía y escala configuradas en THANIA. El
@@ -78,8 +107,9 @@ composición nativa antialiasada; el cambio se aplica al instante sin usar el
 recorte pixelado de GDI. La opción **Mantener el reproductor sobre otras
 ventanas** controla si permanece en primer plano mientras se usan otras
 aplicaciones y está activada de forma predeterminada.
-La cola se consulta desde **Cola de música** y las búsquedas se envían desde el
-chat. No requiere una ventana externa ni claves de API.
+La cola está en la pestaña correspondiente de Ajustes de música y las búsquedas
+se envían desde el chat. El reproductor y los ajustes permanecen integrados en
+THANIA; no se necesita configurar claves de API.
 
 Los cambios se aplican al instante, incluidos los mensajes ya visibles, y se
 guardan con las opciones de texto en

@@ -403,6 +403,39 @@ class MusicLibraryTests(unittest.TestCase):
         finally:
             library.close()
 
+    def test_selected_favorite_can_be_removed_by_title_and_artist(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        try:
+            library.toggle_favorite(
+                track_key="youtube:shared-title-one",
+                title="Shared title",
+                artist="Artist One",
+                genre="Pop",
+                source="https://music.test/one",
+            )
+            library.toggle_favorite(
+                track_key="youtube:shared-title-two",
+                title="Shared title",
+                artist="Artist Two",
+                genre="Pop",
+                source="https://music.test/two",
+            )
+
+            with self.assertRaisesRegex(ValueError, "varias canciones"):
+                library.remove_favorite("Shared title")
+
+            self.assertEqual(
+                library.remove_favorite("Shared title — Artist One"),
+                "Shared title",
+            )
+            self.assertEqual(
+                [favorite.artist for favorite in library.list_favorites()],
+                ["Artist Two"],
+            )
+        finally:
+            library.close()
+
     def test_undoing_queue_removal_also_reverts_its_weak_feedback(self) -> None:
         library = MusicLibrary(":memory:")
         library.open()
@@ -545,6 +578,90 @@ class MusicLibraryTests(unittest.TestCase):
                 self.assertEqual(reopened.list_favorites(), [])
             finally:
                 reopened.close()
+
+    def test_deleting_profile_removes_all_profile_data_and_selects_fallback(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        try:
+            profile = library.create_profile("Ana")
+            library.select_profile(profile.name)
+            library.set_preference("genre", "jazz")
+            library.toggle_favorite(
+                track_key="youtube:abc",
+                title="Yellow",
+                artist="Coldplay",
+            )
+            library.create_playlist("Favoritas")
+            library.add_entry("Favoritas", "Yellow Coldplay", "Yellow")
+            library.add_music_block(
+                entity_type="artist",
+                value="Coldplay",
+                scope="permanent",
+                duration_hours=None,
+                phrase="No recomiendes Coldplay",
+                intensity="strong",
+            )
+            library.record_playback_event(
+                event="started",
+                track_key="youtube:abc",
+                title="Yellow",
+                artist="Coldplay",
+            )
+            library.record_feedback(
+                track_key="youtube:abc",
+                title="Yellow",
+                artist="Coldplay",
+                response="like",
+            )
+            library.save_playback_session({"current_track": {"title": "Yellow"}})
+
+            deleted = library.delete_profile("Ana")
+
+            self.assertEqual(deleted, profile)
+            self.assertEqual(library.active_profile().name, "Predeterminado")
+            self.assertEqual(
+                [item.name for item in library.list_profiles()],
+                ["Predeterminado"],
+            )
+            connection = library._require_connection()
+            for table in (
+                "music_preferences",
+                "music_favorites",
+                "music_history",
+                "music_feedback",
+                "music_blocks",
+                "music_taste_adjustments",
+                "music_playlists",
+                "music_playback_sessions",
+            ):
+                with self.subTest(table=table):
+                    count = connection.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE profile_id = ?",
+                        (profile.id,),
+                    ).fetchone()[0]
+                    self.assertEqual(count, 0)
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM music_playlist_entries"
+                ).fetchone()[0],
+                0,
+            )
+        finally:
+            library.close()
+
+    def test_cannot_delete_the_only_music_profile(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        try:
+            with self.assertRaisesRegex(ValueError, "único perfil"):
+                library.delete_profile("Predeterminado")
+            self.assertEqual(
+                [profile.name for profile in library.list_profiles()],
+                ["Predeterminado"],
+            )
+            self.assertEqual(library.active_profile().name, "Predeterminado")
+        finally:
+            library.close()
 
     def test_legacy_preferences_are_copied_once_and_track_events_are_recorded(self) -> None:
         library = MusicLibrary(":memory:")

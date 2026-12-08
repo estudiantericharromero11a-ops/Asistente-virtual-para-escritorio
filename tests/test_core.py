@@ -200,6 +200,90 @@ class CoreTests(unittest.TestCase):
             module.stop.assert_called_once_with()
             core.stop()
 
+    def test_stop_waits_for_in_flight_dispatch_before_stopping_module(self) -> None:
+        core = Core()
+        module = _module("active")
+        core.register_module(module)
+        handle_started = threading.Event()
+        release_handle = threading.Event()
+        stop_called = threading.Event()
+        shutdown_started = threading.Event()
+        shutdown_finished = threading.Event()
+        shutdown_errors: list[Exception] = []
+
+        def handle(request, emit):
+            handle_started.set()
+            if not release_handle.wait(timeout=2):
+                raise TimeoutError("dispatch was not released")
+            return ModuleResponse({"ok": True})
+
+        def stop_module():
+            stop_called.set()
+
+        def shutdown():
+            shutdown_started.set()
+            try:
+                core.stop()
+            except Exception as error:
+                shutdown_errors.append(error)
+            finally:
+                shutdown_finished.set()
+
+        module.handle.side_effect = handle
+        module.stop.side_effect = stop_module
+
+        with patch("core.lifecycle.log_process"), patch(
+            "core.registry.log_process"
+        ), patch("core.dispatcher.log_process"):
+            core.start()
+            dispatch_thread = threading.Thread(
+                target=lambda: core.dispatch("active", ModuleRequest("run"))
+            )
+            dispatch_thread.start()
+            self.assertTrue(handle_started.wait(timeout=2))
+
+            shutdown_thread = threading.Thread(target=shutdown)
+            shutdown_thread.start()
+            self.assertTrue(shutdown_started.wait(timeout=2))
+            self.assertFalse(shutdown_finished.wait(timeout=0.05))
+            self.assertFalse(stop_called.is_set())
+            with self.assertRaisesRegex(RuntimeError, "cerrando"):
+                core.dispatch("active", ModuleRequest("new_request"))
+            with self.assertRaises(RuntimeError):
+                core.register_module(_module("late"))
+
+            release_handle.set()
+            self.assertTrue(shutdown_finished.wait(timeout=2))
+            dispatch_thread.join(timeout=2)
+            shutdown_thread.join(timeout=2)
+
+        self.assertFalse(dispatch_thread.is_alive())
+        self.assertFalse(shutdown_thread.is_alive())
+        self.assertEqual(shutdown_errors, [])
+        self.assertTrue(stop_called.is_set())
+        self.assertFalse(core.is_module_active("active"))
+
+    def test_stop_from_active_dispatch_is_rejected_without_deadlock(self) -> None:
+        core = Core()
+        module = _module("active")
+        core.register_module(module)
+
+        def stop_during_handle(request, emit):
+            core.stop()
+            return ModuleResponse()
+
+        module.handle.side_effect = stop_during_handle
+
+        with patch("core.lifecycle.log_process"), patch(
+            "core.registry.log_process"
+        ), patch("core.dispatcher.log_process"):
+            core.start()
+            with self.assertRaisesRegex(RuntimeError, "solicitud activa"):
+                core.dispatch("active", ModuleRequest("run"))
+            core.stop()
+
+        module.stop.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

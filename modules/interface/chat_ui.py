@@ -16,6 +16,7 @@ from modules.interface.settings import (
     load_settings,
     save_settings,
 )
+from modules.interface.window_geometry import WindowGeometryManager
 from modules.interface.theme import (
     COLOR_LABELS,
     DEFAULT_COLORS,
@@ -83,6 +84,9 @@ class ChatUI:
         music_settings_setter: (
             Callable[[Mapping[str, object]], Mapping[str, object]] | None
         ) = None,
+        music_library_provider: (
+            Callable[[str | None], Mapping[str, object]] | None
+        ) = None,
     ) -> None:
         """Crea la ventana, sus controles y la conversación inicial.
 
@@ -101,6 +105,8 @@ class ChatUI:
                 la capa de aplicación.
             music_volume_setter: Cambia el volumen mediante el enrutador musical.
             music_seek_setter: Cambia la posición mediante el enrutador musical.
+            music_library_provider: Consulta los elementos para la biblioteca
+                musical del panel de ajustes.
 
         Returns:
             None.
@@ -115,22 +121,29 @@ class ChatUI:
         self.music_seek_setter = music_seek_setter
         self.music_settings_provider = music_settings_provider
         self.music_settings_setter = music_settings_setter
+        self.music_library_provider = music_library_provider
         self.model_preferences = model_preferences or load_model_preferences()
         self._active_chat_model = self.model_preferences.chat_model
         self.cola: queue.Queue[tuple[str, object]] = queue.Queue()
         self.ocupado = False
         self._notificaciones_pendientes: list[str] = []
+        self._music_activity_messages: list[str] = []
         self._mensajes: list[dict[str, str]] = []
         self._mensajes_visuales: list[tuple[str, tk.Label]] = []
         self._texto_respuesta = ""
         self._etiqueta_respuesta: tk.Label | None = None
         self._rueda_pendiente = 0
+        self._rueda_ajustes_pendiente = 0
         self._placeholder_activo = True
         self._generacion_cancelada = False
         self._cerrando = False
         self._iniciando = inicializando
         self._worker: threading.Thread | None = None
         self.preferencias = load_settings()
+        self._window_geometry_manager = WindowGeometryManager(
+            self.preferencias,
+            self._programar_guardado,
+        )
         self.tema = Theme(self.preferencias)
         self._tema_aplicado = False
         avatar_dir = Path(__file__).parent / "assets"
@@ -163,6 +176,13 @@ class ChatUI:
         self._variable_scroll_thania: tk.BooleanVar | None = None
         self._canvas_colores: tk.Canvas | None = None
         self._barra_colores: tk.Scrollbar | None = None
+        self._canvas_ajustes: tk.Canvas | None = None
+        self._barra_ajustes: tk.Scrollbar | None = None
+        self._paneles_ajustes: tk.Frame | None = None
+        self._ventana_paneles_ajustes: int | None = None
+        self._panel_ajustes_izquierdo: tk.Frame | None = None
+        self._panel_ajustes_derecho: tk.Frame | None = None
+        self._modo_apilado_ajustes: bool | None = None
         self._check_numeros_igual: tk.Checkbutton | None = None
         self._check_on_acento_auto: tk.Checkbutton | None = None
         self._botones_color: dict[str, tk.Button] = {}
@@ -172,11 +192,11 @@ class ChatUI:
 
         root.title(titulo)
         root.iconphoto(True, self._avatar)
-        root.geometry("1180x780")
         root.minsize(780, 560)
         root.configure(bg=_COLORES["background"])
         root.protocol("WM_DELETE_WINDOW", self.cerrar)
         root.bind("<Configure>", self._ajustar_botones_compactos)
+        self._window_geometry_manager.attach(root, "main")
 
         self._crear_distribucion()
         self._crear_barra_lateral()
@@ -287,10 +307,10 @@ class ChatUI:
             side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 0)
         )
 
-        self.boton_cola_musica = self._crear_boton(
+        self.boton_ajustes_musica = self._crear_boton(
             self.lateral,
-            "♫   Cola de música",
-            lambda: self._enviar_comando_musica("/queue"),
+            "♫   Ajustes de música",
+            self.mostrar_ajustes_musica,
             bg=_COLORES["sidebar"],
             fg=_COLORES["muted"],
             active_bg=_COLORES["surface_alt"],
@@ -299,23 +319,7 @@ class ChatUI:
             padx=10,
             pady=9,
         )
-        self.boton_cola_musica.pack(
-            side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 0)
-        )
-
-        self.boton_reproductor_musica = self._crear_boton(
-            self.lateral,
-            "♫   Reproductor de música",
-            self.mostrar_reproductor_musica,
-            bg=_COLORES["sidebar"],
-            fg=_COLORES["muted"],
-            active_bg=_COLORES["surface_alt"],
-            font=(_FUENTE, 9),
-            anchor="w",
-            padx=10,
-            pady=9,
-        )
-        self.boton_reproductor_musica.pack(
+        self.boton_ajustes_musica.pack(
             side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 0)
         )
 
@@ -831,6 +835,11 @@ class ChatUI:
             self.model_preferences,
             self._actualizar_preferencias_modelo,
             self._cerrar_ajustes_modelos,
+            window_geometry_manager=getattr(
+                self,
+                "_window_geometry_manager",
+                None,
+            ),
         )
 
     def _actualizar_preferencias_modelo(
@@ -858,13 +867,22 @@ class ChatUI:
             set_volume=self.music_volume_setter,
             get_settings=self.music_settings_provider,
             save_settings=self.music_settings_setter,
+            get_library_state=self.music_library_provider,
             open_player=self.mostrar_reproductor_musica,
+            is_player_visible=self._reproductor_musica_visible,
             colors=self.tema.colors,
             font_family=self.preferencias["font_family"],
             font_scale=self.preferencias["font_scale"],
             font_style=self.preferencias["font_style"],
             on_close=self._cerrar_ajustes_musica,
+            window_geometry_manager=getattr(
+                self,
+                "_window_geometry_manager",
+                None,
+            ),
         )
+        for message in getattr(self, "_music_activity_messages", []):
+            self._dialogo_ajustes_musica.add_activity(message)
 
     def mostrar_cola_musica(self) -> None:
         """Abre el panel musical directamente en la cola y el historial."""
@@ -888,7 +906,6 @@ class ChatUI:
         """Envía órdenes musicales y muestra sus avisos en ambos paneles."""
         def notificar(message: str) -> None:
             report(message)
-            self.mostrar_notificacion(message)
 
         try:
             return self.al_enviar(command, notificar)
@@ -900,14 +917,24 @@ class ChatUI:
                 status="ERROR",
             )
             notificar(message)
+            self.mostrar_notificacion(message)
             return None
 
     def _enviar_comando_musica(self, command: str) -> None:
         """Envía un control del reproductor por el enrutador habitual del chat."""
-        try:
-            self.al_enviar(command, self.mostrar_notificacion)
-        except (RuntimeError, TypeError, ValueError) as error:
-            self.mostrar_notificacion(f"No pude controlar la música: {error}")
+        def ejecutar() -> None:
+            try:
+                self.al_enviar(command, self.mostrar_notificacion)
+            except (RuntimeError, TypeError, ValueError) as error:
+                self.mostrar_notificacion(
+                    f"No pude controlar la música: {error}"
+                )
+
+        threading.Thread(
+            target=ejecutar,
+            name="thania-music-command",
+            daemon=True,
+        ).start()
 
     def mostrar_reproductor_musica(self) -> None:
         """Muestra u oculta el reproductor compacto de THANIA."""
@@ -943,6 +970,19 @@ class ChatUI:
             always_on_top=self.preferencias["music_player_always_on_top"],
             position=self._posicion_guardada_reproductor_musica(),
             on_position_change=self._guardar_posicion_reproductor_musica,
+            window_geometry_manager=getattr(
+                self,
+                "_window_geometry_manager",
+                None,
+            ),
+        )
+
+    def _reproductor_musica_visible(self) -> bool:
+        player = self._dialogo_musica
+        return (
+            player is not None
+            and player.window.winfo_exists()
+            and player.window.winfo_viewable()
         )
 
     def _posicion_guardada_reproductor_musica(
@@ -972,7 +1012,7 @@ class ChatUI:
         else:
             self._dialogo_musica.hide()
             self.mostrar_notificacion(
-                "Reproductor oculto. Usa el botón lateral para mostrarlo."
+                "Reproductor oculto. Usa Ajustes de música para mostrarlo."
             )
         return True
 
@@ -1022,11 +1062,14 @@ class ChatUI:
         ventana = tk.Toplevel(self.root)
         self._ventana_ajustes = ventana
         ventana.title("Ajustes de interfaz · THANIA")
-        ventana.geometry("1050x760")
-        ventana.minsize(900, 650)
+        ventana.minsize(720, 500)
         ventana.configure(bg=_COLORES["background"])
         ventana.transient(self.root)
         ventana.protocol("WM_DELETE_WINDOW", self._guardar_y_cerrar_ajustes)
+        self._window_geometry_manager.attach(
+            ventana,
+            "interface_settings",
+        )
 
         contenedor = tk.Frame(ventana, bg=_COLORES["background"])
         contenedor.pack(fill=tk.BOTH, expand=True, padx=22, pady=18)
@@ -1040,22 +1083,62 @@ class ChatUI:
         ).pack(fill=tk.X)
         tk.Label(
             contenedor,
-            text="Personaliza la paleta y la tipografía de THANIA.",
+            text=(
+                "Personaliza la apariencia y el tamaño de las ventanas. "
+                "Sus tamaños y posiciones se recuerdan automáticamente."
+            ),
             bg=_COLORES["background"],
             fg=_COLORES["muted"],
             font=(_FUENTE, 9),
             anchor="w",
         ).pack(fill=tk.X, pady=(3, 14))
 
-        paneles = tk.Frame(contenedor, bg=_COLORES["background"])
-        paneles.pack(fill=tk.BOTH, expand=True)
+        cuerpo = tk.Frame(contenedor, bg=_COLORES["background"])
+        cuerpo.pack(fill=tk.BOTH, expand=True)
+        canvas_ajustes = tk.Canvas(
+            cuerpo,
+            bg=_COLORES["background"],
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        self._canvas_ajustes = canvas_ajustes
+        barra_ajustes = tk.Scrollbar(
+            cuerpo,
+            orient=tk.VERTICAL,
+            command=canvas_ajustes.yview,
+            width=14,
+            relief=tk.FLAT,
+            borderwidth=0,
+            highlightthickness=0,
+            bg=_COLORES["background"],
+            troughcolor=_COLORES["background"],
+            activebackground=_COLORES["primary"],
+        )
+        self._barra_ajustes = barra_ajustes
+        canvas_ajustes.configure(yscrollcommand=barra_ajustes.set)
+        canvas_ajustes.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        barra_ajustes.pack(side=tk.RIGHT, fill=tk.Y)
+
+        paneles = tk.Frame(canvas_ajustes, bg=_COLORES["background"])
+        self._paneles_ajustes = paneles
+        self._ventana_paneles_ajustes = canvas_ajustes.create_window(
+            (0, 0),
+            window=paneles,
+            anchor=tk.NW,
+        )
+        paneles.bind(
+            "<Configure>",
+            lambda event: canvas_ajustes.configure(
+                scrollregion=canvas_ajustes.bbox("all")
+            ),
+        )
+        canvas_ajustes.bind("<Configure>", self._adaptar_paneles_ajustes)
         panel_izquierdo = tk.Frame(
             paneles, bg=_COLORES["background"], width=410
         )
-        panel_izquierdo.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 14))
-        panel_izquierdo.pack_propagate(False)
+        self._panel_ajustes_izquierdo = panel_izquierdo
         panel_derecho = tk.Frame(paneles, bg=_COLORES["background"])
-        panel_derecho.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._panel_ajustes_derecho = panel_derecho
 
         bloque_fuentes = tk.Frame(
             panel_izquierdo,
@@ -1630,6 +1713,17 @@ class ChatUI:
         ).pack(side=tk.LEFT)
         self._crear_boton(
             acciones,
+            "Restablecer ventanas",
+            self._restablecer_tamano_ventanas,
+            bg=_COLORES["surface"],
+            fg=_COLORES["secondary"],
+            active_bg=_COLORES["surface_alt"],
+            font=(_FUENTE, 9),
+            padx=10,
+            pady=7,
+        ).pack(side=tk.LEFT, padx=(8, 0))
+        self._crear_boton(
+            acciones,
             "Listo",
             self._guardar_y_cerrar_ajustes,
             bg=_COLORES["primary"],
@@ -1649,6 +1743,54 @@ class ChatUI:
         self._actualizar_muestras_color()
         ventana.after_idle(ventana.lift)
         ventana.after_idle(ventana.focus_force)
+
+    def _adaptar_paneles_ajustes(self, event: tk.Event) -> None:
+        """Ajusta las columnas o apila los paneles según el ancho disponible."""
+        canvas = self._canvas_ajustes
+        paneles = self._paneles_ajustes
+        panel_izquierdo = self._panel_ajustes_izquierdo
+        panel_derecho = self._panel_ajustes_derecho
+        ventana_paneles = self._ventana_paneles_ajustes
+        if (
+            event.widget is not canvas
+            or canvas is None
+            or paneles is None
+            or panel_izquierdo is None
+            or panel_derecho is None
+            or ventana_paneles is None
+        ):
+            return
+
+        ancho = max(1, event.width)
+        canvas.itemconfigure(ventana_paneles, width=ancho)
+        apilado = ancho < 960
+        if apilado != self._modo_apilado_ajustes:
+            panel_izquierdo.pack_forget()
+            panel_derecho.pack_forget()
+            if apilado:
+                panel_izquierdo.pack_propagate(True)
+                panel_izquierdo.pack(fill=tk.X, pady=(0, 14))
+                panel_derecho.pack(fill=tk.BOTH, expand=True)
+            else:
+                panel_izquierdo.pack_propagate(False)
+                panel_izquierdo.pack(
+                    side=tk.LEFT,
+                    fill=tk.Y,
+                    padx=(0, 14),
+                )
+                panel_derecho.pack(
+                    side=tk.LEFT,
+                    fill=tk.BOTH,
+                    expand=True,
+                )
+            self._modo_apilado_ajustes = apilado
+
+        if apilado:
+            panel_izquierdo.configure(width=ancho)
+        else:
+            panel_izquierdo.configure(
+                width=max(360, min(500, round(ancho * 0.38)))
+            )
 
     def _seleccionar_paleta(self, nombre: str) -> None:
         """Cambia a una paleta predefinida o conserva la paleta personalizada."""
@@ -1867,6 +2009,14 @@ class ChatUI:
     def _restablecer_ajustes(self) -> None:
         """Restaura la paleta, tipografía y preferencias del chat."""
         self.preferencias = default_settings()
+        geometry_manager = getattr(
+            self,
+            "_window_geometry_manager",
+            None,
+        )
+        if geometry_manager is not None:
+            geometry_manager.update_preferences(self.preferencias)
+            geometry_manager.reset_all()
         if self._variable_paleta is not None:
             self._variable_paleta.set(self.preferencias["palette"])
             self._variable_estilo.set(self.preferencias["font_style"])
@@ -1914,6 +2064,14 @@ class ChatUI:
             self._texto_escala.configure(text="100%")
         self.apply_theme()
         self._actualizar_muestras_color()
+        self._programar_guardado()
+
+    def _restablecer_tamano_ventanas(self) -> None:
+        """Restaura tamaño y posición predeterminados en cada ventana."""
+        self.preferencias["music_player_position"] = None
+        self._window_geometry_manager.reset_all()
+        if self._dialogo_musica is not None:
+            self._dialogo_musica.set_position(None)
         self._programar_guardado()
 
     def _programar_guardado(self) -> None:
@@ -1991,6 +2149,14 @@ class ChatUI:
         self._variable_scroll_thania = None
         self._canvas_colores = None
         self._barra_colores = None
+        self._canvas_ajustes = None
+        self._barra_ajustes = None
+        self._paneles_ajustes = None
+        self._ventana_paneles_ajustes = None
+        self._panel_ajustes_izquierdo = None
+        self._panel_ajustes_derecho = None
+        self._modo_apilado_ajustes = None
+        self._rueda_ajustes_pendiente = 0
 
     def _agregar_mensaje(
         self, rol: str, texto: str, auto_scroll: bool = True
@@ -2140,11 +2306,13 @@ class ChatUI:
             return None
 
         canvas_colores = getattr(self, "_canvas_colores", None)
-        atributo_pendiente = (
-            "_rueda_colores_pendiente"
-            if canvas is canvas_colores
-            else "_rueda_pendiente"
-        )
+        canvas_ajustes = getattr(self, "_canvas_ajustes", None)
+        if canvas is canvas_colores:
+            atributo_pendiente = "_rueda_colores_pendiente"
+        elif canvas is canvas_ajustes:
+            atributo_pendiente = "_rueda_ajustes_pendiente"
+        else:
+            atributo_pendiente = "_rueda_pendiente"
         delta = getattr(event, "delta", 0)
         if delta:
             pendiente = getattr(self, atributo_pendiente, 0) + delta
@@ -2164,6 +2332,7 @@ class ChatUI:
         """Resuelve el área desplazable asociada al widget bajo el cursor."""
         widget = getattr(event, "widget", None)
         canvas_colores = getattr(self, "_canvas_colores", None)
+        canvas_ajustes = getattr(self, "_canvas_ajustes", None)
         while widget is not None:
             if widget in (
                 self.canvas,
@@ -2175,6 +2344,11 @@ class ChatUI:
                 getattr(self, "_barra_colores", None),
             ):
                 return canvas_colores
+            if canvas_ajustes is not None and widget in (
+                canvas_ajustes,
+                getattr(self, "_barra_ajustes", None),
+            ):
+                return canvas_ajustes
             if widget is getattr(self, "principal", None):
                 return self.canvas
             widget = getattr(widget, "master", None)
@@ -2328,6 +2502,10 @@ class ChatUI:
     def mostrar_notificacion(self, mensaje: str) -> None:
         """Encola un estado asíncrono para mostrarlo aparte de la respuesta."""
         self.cola.put(("notificacion", mensaje))
+
+    def mostrar_estado_musica(self, mensaje: str) -> None:
+        """Encola estados del reproductor para el panel de actividad musical."""
+        self.cola.put(("music_status", mensaje))
 
     def detener(self) -> None:
         """Cancela inmediatamente la respuesta activa."""
@@ -2537,6 +2715,19 @@ class ChatUI:
                         self._notificaciones_pendientes.append(str(dato))
                     else:
                         self._agregar_mensaje("assistant", str(dato))
+                elif tipo == "music_status":
+                    message = str(dato)
+                    if not hasattr(self, "_music_activity_messages"):
+                        self._music_activity_messages = []
+                    self._music_activity_messages.append(message)
+                    del self._music_activity_messages[:-50]
+                    dialog = getattr(self, "_dialogo_ajustes_musica", None)
+                    if (
+                        dialog is not None
+                        and dialog.window.winfo_exists()
+                    ):
+                        dialog.add_activity(message)
+                        dialog.refresh_state()
                 elif tipo == "open_music_queue":
                     self.mostrar_cola_musica()
                 elif tipo == "inicio_completado":

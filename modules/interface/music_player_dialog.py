@@ -19,6 +19,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageTk
 
 from core.process_log import log_process
 from modules.interface.theme import correct_contrast_color, darken_color
+from modules.interface.window_geometry import WindowGeometryManager
 
 _COVER_IMAGE_SIZE = 96
 _COVER_EDGE_CROP = 0.1
@@ -49,6 +50,7 @@ class MusicPlayerDialog:
         corner_scale: int = 2,
         always_on_top: bool = True,
         position: tuple[int, int] | None = None,
+        window_geometry_manager: WindowGeometryManager | None = None,
     ) -> None:
         self._get_state = get_state
         self._send_command = send_command
@@ -81,6 +83,7 @@ class MusicPlayerDialog:
         self._shuffle = False
         self._duration = 0.0
         self._track_title = ""
+        self._track_artist = ""
         self._last_volume = 70
         self._pending_volume: int | None = None
         self._pending_seek: float | None = None
@@ -102,6 +105,11 @@ class MusicPlayerDialog:
             tuple[tk.Label, str, str, int, bool]
         ] = []
         self._theme_buttons: list[tuple[tk.Button, bool, int]] = []
+        self._artist_block_icon: tk.Canvas | None = None
+        self._artist_block_image: ImageTk.PhotoImage | None = None
+        self._artist_block_image_item: int | None = None
+        self._artist_block_enabled = False
+        self._artist_block_colors: tuple[str, str] | None = None
         self._colors: dict[str, str] = {}
         self._base_colors = dict(colors)
         self._cover_accent: str | None = None
@@ -135,6 +143,12 @@ class MusicPlayerDialog:
             self._position_bottom_right()
         else:
             self._set_window_position(*self._position)
+        if window_geometry_manager is not None:
+            window_geometry_manager.attach(
+                self.window,
+                "music_player",
+                apply_default=False,
+            )
         self.window.deiconify()
         self.window.lift()
         self.window.after_idle(self._apply_topmost)
@@ -376,27 +390,28 @@ class MusicPlayerDialog:
 
         controls = self._frame(details, background="surface_alt")
         controls.pack(anchor=tk.CENTER, pady=(0, 2))
-        self.stop_button = self._button(
-            controls,
-            "■",
-            lambda: self._send_command("/stop"),
-            size=28,
-        )
-        self.stop_button.pack(side=tk.LEFT, padx=(0, 5))
+        control_padding = {"padx": 3, "pady": 1}
         self.favorite_button = self._button(
             controls,
             "♡",
             lambda: self._send_command("/favorite"),
             size=28,
         )
-        self.favorite_button.pack(side=tk.LEFT, padx=(0, 5))
+        self.favorite_button.grid(row=0, column=0, **control_padding)
+        self.stop_button = self._button(
+            controls,
+            "■",
+            lambda: self._send_command("/stop"),
+            size=28,
+        )
+        self.stop_button.grid(row=0, column=1, **control_padding)
         self.previous_button = self._button(
             controls,
             "◀◀",
             lambda: self._send_command("/previous"),
             size=28,
         )
-        self.previous_button.pack(side=tk.LEFT, padx=(0, 5))
+        self.previous_button.grid(row=0, column=2, **control_padding)
         self.pause_button = self._button(
             controls,
             "||",
@@ -404,28 +419,60 @@ class MusicPlayerDialog:
             size=42,
             prominent=True,
         )
-        self.pause_button.pack(side=tk.LEFT, padx=5)
+        self.pause_button.grid(row=0, column=3, padx=5, pady=1)
         self.skip_button = self._button(
             controls,
             "▶▶",
             lambda: self._send_command("/skip"),
             size=28,
         )
-        self.skip_button.pack(side=tk.LEFT, padx=(5, 0))
+        self.skip_button.grid(row=0, column=4, **control_padding)
         self.shuffle_button = self._button(
             controls,
             "🔀",
             self._toggle_shuffle,
             size=28,
         )
-        self.shuffle_button.pack(side=tk.LEFT, padx=(5, 0))
+        self.shuffle_button.grid(row=0, column=5, **control_padding)
+        self.not_recommend_button = self._button(
+            controls,
+            "⊘",
+            lambda: self._send_command("no recomiendes esta canción"),
+            size=28,
+        )
+        self.not_recommend_button.grid(row=0, column=6, **control_padding)
+        self.ban_artist_button = self._button(
+            controls,
+            " ",
+            self._ban_current_artist,
+            size=28,
+        )
+        self.ban_artist_button.configure(text="")
+        self.ban_artist_button.grid(row=1, column=6, **control_padding)
+        self.ban_artist_button.configure(state=tk.DISABLED)
+        self._artist_block_icon = tk.Canvas(
+            self.ban_artist_button,
+            width=24,
+            height=24,
+            bg=self._colors["surface_alt"],
+            highlightthickness=0,
+            borderwidth=0,
+            cursor="hand2",
+        )
+        self._artist_block_icon.pack()
+        self._artist_block_icon.bind(
+            "<Button-1>",
+            lambda _event: self._ban_current_artist(),
+        )
+        self._artist_block_icon.configure(state=tk.DISABLED, cursor="arrow")
+        self._draw_artist_block_icon()
         self.repeat_button = self._button(
             controls,
             "🔁",
             self._toggle_repeat,
             size=28,
         )
-        self.repeat_button.pack(side=tk.LEFT, padx=(5, 0))
+        self.repeat_button.grid(row=1, column=7, **control_padding)
 
         volume_row = self._frame(details, background="surface_alt")
         volume_row.pack(anchor=tk.CENTER)
@@ -465,12 +512,13 @@ class MusicPlayerDialog:
         *,
         size: int,
         prominent: bool = False,
+        width: int | None = None,
     ) -> tk.Button:
         button = tk.Button(
             parent,
             text=text,
             command=command,
-            width=2 if size < 45 else 3,
+            width=width if width is not None else (2 if size < 45 else 3),
             height=1,
             relief=tk.FLAT,
             borderwidth=0,
@@ -536,6 +584,12 @@ class MusicPlayerDialog:
                     else self._colors["text"]
                 )
             )
+        artist_block_icon = getattr(self, "_artist_block_icon", None)
+        if artist_block_icon is not None:
+            artist_block_icon.configure(
+                bg=self._colors["surface_alt"]
+            )
+            self._draw_artist_block_icon()
         if hasattr(self, "favorite_button"):
             self.favorite_button.configure(
                 fg=(
@@ -558,6 +612,70 @@ class MusicPlayerDialog:
         self._draw_cover()
         self._draw_progress()
         self._draw_volume()
+
+    def _draw_artist_block_icon(self) -> None:
+        icon = getattr(self, "_artist_block_icon", None)
+        if icon is None:
+            return
+        color = (
+            self._colors["text"]
+            if self._track_artist and getattr(self, "_active", False)
+            else self._colors["muted"]
+        )
+        background = self._colors["surface_alt"]
+        icon_colors = (color, background)
+        if icon_colors == getattr(self, "_artist_block_colors", None):
+            return
+        size = 24
+        scale = 4
+        image = Image.new("RGBA", (size * scale, size * scale), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+
+        def point(value: int) -> int:
+            return value * scale
+
+        draw.ellipse(
+            (point(8), point(2), point(16), point(10)),
+            fill=color,
+        )
+        draw.polygon(
+            [
+                (point(4), point(22)),
+                (point(4), point(19)),
+                (point(6), point(16)),
+                (point(9), point(13)),
+                (point(12), point(12)),
+                (point(15), point(13)),
+                (point(18), point(16)),
+                (point(20), point(19)),
+                (point(20), point(22)),
+            ],
+            fill=color,
+        )
+        draw.line(
+            (point(2), point(2), point(22), point(22)),
+            fill=background,
+            width=point(5),
+        )
+        draw.line(
+            (point(2), point(2), point(22), point(22)),
+            fill=color,
+            width=point(2),
+        )
+        image = image.resize((size, size), Image.Resampling.LANCZOS)
+        self._artist_block_image = ImageTk.PhotoImage(image, master=self.window)
+        self._artist_block_colors = icon_colors
+        if self._artist_block_image_item is None:
+            self._artist_block_image_item = icon.create_image(
+                size // 2,
+                size // 2,
+                image=self._artist_block_image,
+            )
+        else:
+            icon.itemconfigure(
+                self._artist_block_image_item,
+                image=self._artist_block_image,
+            )
 
     def _draw_cover(self, event: tk.Event | None = None) -> None:
         if not hasattr(self, "cover"):
@@ -730,19 +848,33 @@ class MusicPlayerDialog:
 
     def hide(self) -> None:
         """Oculta el panel sin cerrar el reproductor ni perder su posición."""
-        if self._closed or not self._visible:
+        if getattr(self, "_closed", False) or not getattr(self, "_visible", True):
             return
+        poll_after = getattr(self, "_poll_after", None)
+        if poll_after is not None:
+            try:
+                self.window.after_cancel(poll_after)
+            except tk.TclError:
+                pass
+            self._poll_after = None
         self.window.withdraw()
         self._visible = False
 
     def show(self) -> None:
         """Muestra el panel en su posición actual."""
-        if self._closed or self._visible:
+        if getattr(self, "_closed", False) or getattr(self, "_visible", True):
             return
         self.window.attributes("-topmost", self._always_on_top)
         self.window.deiconify()
         self.window.lift()
         self._visible = True
+        if getattr(self, "_poll_after", None) is None:
+            callback = (
+                self._drain_results
+                if getattr(self, "_request_pending", False)
+                else self._request_state
+            )
+            self._poll_after = self.window.after(100, callback)
         self.window.after_idle(self._apply_topmost)
 
     def _position_bottom_right(self) -> None:
@@ -791,7 +923,11 @@ class MusicPlayerDialog:
         self._volume_sync_after = None
 
     def _request_state(self) -> None:
-        if self._closed or self._request_pending:
+        if (
+            getattr(self, "_closed", False)
+            or not getattr(self, "_visible", True)
+            or getattr(self, "_request_pending", False)
+        ):
             return
         self._request_pending = True
         threading.Thread(
@@ -804,13 +940,13 @@ class MusicPlayerDialog:
     def _read_state(self) -> None:
         try:
             state = self._get_state()
-        except (KeyError, RuntimeError, TimeoutError, TypeError, ValueError) as error:
+        except Exception as error:
             self._results.put((False, str(error)))
         else:
             self._results.put((True, state))
 
     def _drain_results(self) -> None:
-        if self._closed:
+        if self._closed or not self._visible:
             return
         self._drain_thumbnail_results()
         try:
@@ -820,7 +956,17 @@ class MusicPlayerDialog:
             return
         self._request_pending = False
         if succeeded and isinstance(result, Mapping):
-            self._render_state(result)
+            try:
+                self._render_state(result)
+            except Exception as error:
+                log_process(
+                    "interface.music_player",
+                    f"No se pudo actualizar el estado: {error}",
+                    status="WARN",
+                )
+                self.subtitle_label.configure(
+                    text="No se pudo actualizar el reproductor."
+                )
         else:
             self.subtitle_label.configure(
                 text=f"No se pudo leer el reproductor: {result}"
@@ -857,6 +1003,16 @@ class MusicPlayerDialog:
         if repeat_current != (repeat_mode == "track"):
             raise TypeError("El estado de repetición del reproductor es inconsistente.")
         track_title = str(title) if active or can_replay else ""
+        previous_artist_icon_state = (
+            bool(getattr(self, "_track_artist", ""))
+            and bool(getattr(self, "_active", False))
+        )
+        artist_value = state.get("artist", "")
+        self._track_artist = (
+            str(artist_value).strip()
+            if isinstance(artist_value, str)
+            else ""
+        )
         if self._pending_seek is not None and (
             not active or self._seek_track_title != track_title
         ):
@@ -864,6 +1020,8 @@ class MusicPlayerDialog:
         self._duration = duration
         self._track_title = track_title
         self._active = active
+        if previous_artist_icon_state != bool(self._track_artist and active):
+            self._draw_artist_block_icon()
         self._is_favorite = is_favorite
         self._profile_name = profile_name
         thumbnail_url = state.get("thumbnail_url")
@@ -952,6 +1110,24 @@ class MusicPlayerDialog:
         )
         self.stop_button.configure(state=tk.NORMAL if active else tk.DISABLED)
         self.skip_button.configure(state=tk.NORMAL if active else tk.DISABLED)
+        if hasattr(self, "not_recommend_button"):
+            self.not_recommend_button.configure(
+                state=tk.NORMAL if active else tk.DISABLED
+            )
+        can_block_artist = active and bool(self._track_artist)
+        if can_block_artist != getattr(self, "_artist_block_enabled", False):
+            self._artist_block_enabled = can_block_artist
+            if hasattr(self, "ban_artist_button"):
+                self.ban_artist_button.configure(
+                    state=tk.NORMAL if can_block_artist else tk.DISABLED,
+                    cursor="hand2" if can_block_artist else "arrow",
+                )
+            artist_block_icon = getattr(self, "_artist_block_icon", None)
+            if artist_block_icon is not None:
+                artist_block_icon.configure(
+                    state=tk.NORMAL if can_block_artist else tk.DISABLED,
+                    cursor="hand2" if can_block_artist else "arrow",
+                )
         if (
             self._pending_seek is not None
             and abs(elapsed - self._pending_seek) <= 1.5
@@ -1060,7 +1236,21 @@ class MusicPlayerDialog:
             self._draw_cover()
 
     def _toggle_pause(self) -> None:
-        self._send_command("/resume" if self._paused else "/pause")
+        if not getattr(self, "_active", False):
+            return
+        resume_requested = self._paused
+        self._paused = not resume_requested
+        self.pause_button.configure(
+            text="||" if not self._paused else "▶",
+            state=tk.NORMAL,
+        )
+        self._send_command("/resume" if resume_requested else "/pause")
+
+    def _ban_current_artist(self) -> None:
+        artist = self._track_artist.strip()
+        if not artist or not getattr(self, "_active", False):
+            return
+        self._send_command(f"no pongas más a {artist}")
 
     def _toggle_repeat(self) -> None:
         next_mode = {
@@ -1098,6 +1288,13 @@ class MusicPlayerDialog:
         )
 
     def _replay_last(self) -> None:
+        self._active = True
+        self._paused = False
+        self.pause_button.configure(
+            text="||",
+            command=self._toggle_pause,
+            state=tk.NORMAL,
+        )
         self._send_command("/replay")
 
     def close(self) -> None:

@@ -88,6 +88,30 @@ _PROFILE_LIST = re.compile(
     r"(?:los\s+)?perfiles?\s*(?:existentes?|disponibles?)?\s*[.!?]*$",
     re.IGNORECASE,
 )
+_LIST_MUSIC_PREFERENCES = re.compile(
+    r"^[¿¡]?(?:"
+    r"(?:hablame|cuentame|dime|describe(?:me)?|muestrame|muestra|"
+    r"resume(?:me)?|lista|consulta)\s+"
+    r"(?:(?:un\s+poco|algo)\s+)?(?:de\s+)?(?:mis\s+)?"
+    r"(?:gustos|preferencias)\s+musicales"
+    r"|cuales?\s+son\s+(?:mis\s+)?(?:gustos|preferencias)\s+musicales"
+    r"|que\s+sabes\s+(?:de|sobre)\s+(?:mis\s+)?"
+    r"(?:gustos|preferencias)\s+musicales"
+    r")\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_LIST_BLOCKED_MUSIC = re.compile(
+    r"^(?:(?:que|cuales)\s+|"
+    r"(?:muestra(?:me)?|lista|dime|ver|ensename)\s+"
+    r"(?:(?:mis|los|las)\s+)?)?"
+    r"(?P<entity>artistas?|canciones?|generos?)"
+    r"(?:\s+(?:tengo|estan|esta))?\s+"
+    r"(?:bloquead[oa]s?|banead[oa]s?|excluid[oa]s?|vetad[oa]s?)"
+    r"\s*[.!?]*$|"
+    r"^(?:que|cuales)\s+(?:tengo|he\s+dejado)\s+"
+    r"(?:bloqueado|baneado|excluido|vetado)s?\s*[.!?]*$",
+    re.IGNORECASE,
+)
 _PROFILE_FAVORITES = re.compile(
     r"^(?:(?:cu[aá]les?\s+son|dime|muestra(?:me)?|lista|"
     r"ens[eé]ñame|ver)\s+)?(?:las\s+)?canciones\s+"
@@ -349,7 +373,16 @@ _TASTE_TEMPORARY = re.compile(
 _TASTE_PERMANENT = re.compile(
     r"^(?:no quiero volver a escuchar|no vuelvas a poner|"
     r"no pongas mas|nunca mas pongas|bloquea|odio|detesto|"
-    r"ya me canse de|no me gusta)\s+(.+?)\s*[.!?]*$",
+    r"ya me canse de|no me gusta|no recomiendes)\s+"
+    r"(?:mas\s+|más\s+)?(.+?)\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_TASTE_PERMANENT_MULTI = re.compile(
+    r"^(?:anota(?:\s+esto)?[,:]?\s*)?"
+    r"(?:no me gusta|no quiero escuchar|no quiero volver a escuchar)\s+"
+    r"(?:la\s+)?musica\s+(.+?)\s+(?:y\s+menos|ni)\s+"
+    r"(?:las\s+canciones\s+de\s+|menos\s+|a\s+)?(.+?)"
+    r"\s*[.!?]*$",
     re.IGNORECASE,
 )
 _TASTE_UNDO = re.compile(
@@ -412,6 +445,25 @@ def _parse_taste_adjustment(
             scope="queue",
             phrase=phrase,
         )
+
+    multi_match = _TASTE_PERMANENT_MULTI.fullmatch(normalized)
+    if multi_match is not None:
+        genre = _original(phrase, multi_match, 1).strip()
+        artist = _original(phrase, multi_match, 2).strip()
+        targets: list[dict[str, str]] = []
+        if genre:
+            targets.append({"entity_type": "genre", "value": genre})
+        if artist:
+            targets.append({"entity_type": "artist", "value": artist})
+        if targets:
+            return MusicTasteAdjustment(
+                "block_many",
+                "",
+                scope="permanent",
+                intensity="strong",
+                phrase=phrase,
+                targets=targets,
+            )
 
     if _TASTE_RESTORE_REPLY.fullmatch(normalized):
         return MusicTasteAdjustment("restore", "", phrase=phrase)
@@ -606,12 +658,28 @@ def interpret_music_text(text: str) -> MusicCommand | None:
         return None
     normalized = _normalize(phrase)
 
+    match = _LIST_BLOCKED_MUSIC.fullmatch(normalized.lstrip("¿¡ \t"))
+    if match is not None:
+        entity = (match.group("entity") or "")
+        entity_type = {
+            "artista": "artist",
+            "artistas": "artist",
+            "cancion": "song",
+            "canciones": "song",
+            "genero": "genre",
+            "generos": "genre",
+        }.get(entity, "")
+        return MusicCommand("blocked_list", mode=entity_type)
+
     match = _PROFILE_FAVORITES.fullmatch(normalized)
     if match is not None:
         return MusicCommand(
             "profile_favorites",
             name=_original(phrase, match, 1),
         )
+
+    if _LIST_MUSIC_PREFERENCES.fullmatch(normalized):
+        return MusicCommand("list_preferences")
 
     if _PROFILE_LIST.fullmatch(normalized):
         return MusicCommand("profile_list")

@@ -40,7 +40,7 @@ def main() -> None:
     def music_status(message: str) -> None:
         chat_ui = chat_ui_ref["value"]
         if chat_ui is not None:
-            chat_ui.mostrar_notificacion(message)
+            chat_ui.mostrar_estado_musica(message)
 
     register_lazy_modules(
         core,
@@ -101,6 +101,7 @@ def main() -> None:
             music_seek_setter=router.seek_music,
             music_settings_provider=router.music_behavior_settings,
             music_settings_setter=router.update_music_behavior_settings,
+            music_library_provider=router.music_library_state,
         )
         chat_ui_ref["value"] = chat_ui
         router.set_music_queue_requested_callback(
