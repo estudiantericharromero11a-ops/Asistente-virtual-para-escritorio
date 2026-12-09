@@ -128,7 +128,9 @@ Desde la barra lateral, **Ajustes de música** —debajo de **Ajustes de
 interfaz**— abre el panel de reproducción, cola e historial, perfiles,
 preferencias, sesiones y biblioteca musical. El botón del reproductor en ese
 panel alterna entre abrir y cerrar el reproductor flotante compacto, que ofrece
-controles, progreso, volumen, favorito y perfil activo.
+controles, progreso, volumen, favorito y perfil activo. Su tamaño se adapta a
+la tipografía seleccionada y al título y perfil actuales para mantener visibles
+sus controles.
 
 Los perfiles musicales son locales y separados: cada uno tiene sus propios
 favoritos, preferencias, feedback, bloqueos e historial. El historial conserva
@@ -216,15 +218,19 @@ pip install -r requirements.txt
 Instala el modelo predeterminado de conversación en Ollama:
 
 ```powershell
-ollama pull gemma3:4b
+ollama pull gemma3:270m
 ollama pull embeddinggemma
 ```
 
 `embeddinggemma` solo se necesita para usar la memoria semántica y requiere
 Ollama 0.11.10 o superior; puedes instalarlo más adelante. En la aplicación,
-abre **Modelos de IA** para elegir entre los modelos instalados. Las
-preferencias se guardan en `%USERPROFILE%\.thania\models.json` y se aplican
-al reiniciar. Si el modelo de conversación guardado ya no está instalado,
+abre **Modelos de IA** para instalar modelos y elegir uno para conversación,
+clasificación o embeddings. También puedes ajustar temperatura, contexto y
+longitud máxima de las respuestas. Los cambios se guardan en
+`%USERPROFILE%\.thania\models.json` y se aplican sin reiniciar; el modelo nuevo
+se carga al enviar el siguiente mensaje. Los embeddings semánticos funcionan
+con modelos locales que Ollama anuncie con capacidad `embedding`; no se limitan
+a la familia Gemma. Si el modelo de conversación guardado ya no está instalado,
 THANIA usa otro modelo compatible disponible solo para esa sesión.
 Verifica que
 Ollama pueda iniciar el servidor:

@@ -55,9 +55,31 @@ def main() -> None:
     def iniciar_ollama_para_sesion() -> None:
         nonlocal ollama_process
         try:
-            from modules.IA_module.ollama_server import iniciar_ollama
+            from modules.IA_module.ollama_server import (
+                iniciar_ollama,
+                precargar_modelo,
+            )
 
             ollama_process = iniciar_ollama(cancel_event=ollama_shutdown)
+            if ollama_shutdown.is_set():
+                return
+
+            for model_name in dict.fromkeys(
+                (
+                    model_preferences.chat_model,
+                    model_preferences.classification_model,
+                )
+            ):
+                if not model_name:
+                    continue
+                try:
+                    precargar_modelo(model_name)
+                except RuntimeError as error:
+                    log_process(
+                        "ollama.model",
+                        f"No se pudo precargar '{model_name}': {error}",
+                        status="WARN",
+                    )
         except Exception as error:
             if ollama_shutdown.is_set():
                 return

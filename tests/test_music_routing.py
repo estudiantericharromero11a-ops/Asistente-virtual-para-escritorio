@@ -534,6 +534,59 @@ class MusicRoutingTests(unittest.TestCase):
         )
         self.assertEqual(messages, [])
 
+    def test_search_title_request_is_sent_to_music_for_autoplay(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse({"text": "Buscando."})
+        router = ChatRouter(core)
+
+        router.enviar("Thania, busca canción Too Sweet", Mock())
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest(
+                "enqueue",
+                {
+                    "source": "Too Sweet",
+                    "allow_longform": True,
+                    "interrupt_current": True,
+                },
+            ),
+        )
+
+    def test_natural_queue_request_does_not_interrupt_or_ignore_tastes(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse({"text": "Buscando."})
+        router = ChatRouter(core)
+
+        router.enviar("coloca en cola la canción Too Sweet", Mock())
+        router.enviar("coloca en cola música que me guste", Mock())
+
+        self.assertEqual(
+            core.dispatch.call_args_list,
+            [
+                unittest.mock.call(
+                    "musica",
+                    ModuleRequest(
+                        "enqueue",
+                        {
+                            "source": "Too Sweet",
+                            "allow_longform": True,
+                        },
+                    ),
+                ),
+                unittest.mock.call(
+                    "musica",
+                    ModuleRequest(
+                        "enqueue",
+                        {
+                            "source": "música que me guste",
+                            "use_preferences": True,
+                        },
+                    ),
+                ),
+            ],
+        )
+
     def test_natural_language_shuffle_and_playlist_commands_are_routed(self) -> None:
         core = Mock()
         core.dispatch.return_value = ModuleResponse({"text": "Listo."})

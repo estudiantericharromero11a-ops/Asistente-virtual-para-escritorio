@@ -91,9 +91,11 @@ disponibles:
   iniciar otra orden de reproducción cancela la sesión actual.
 
 También se reconocen instrucciones naturales como «pon música de Coldplay»,
-«canción anterior», «repite la playlist», «mezcla la cola» y «baja el volumen».
-Las órdenes generales como «Thania, pon música», «pon algo que me guste» o
-«pon música para estudiar» se resuelven directamente en este módulo. THANIA
+«coloca en cola la canción Too Sweet», «canción anterior», «repite la playlist»,
+«busca canción Too Sweet», «mezcla la cola» y «baja el volumen». Las órdenes
+generales como «Thania, pon», «Thania, reproduce», «Thania, pon música»,
+«pon algo que me guste» o «pon música para estudiar» se resuelven
+directamente en este módulo. THANIA
 prepara una mezcla basada en el perfil, el historial y señales de descubrimiento;
 su longitud se configura entre 1 y 30 búsquedas (10 al inicio). Los resultados
 se contrastan con los bloqueos, reproducciones recientes y límites de diversidad

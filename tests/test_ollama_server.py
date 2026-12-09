@@ -62,7 +62,23 @@ class OllamaServerTests(unittest.TestCase):
         self.assertEqual(response["message"]["content"], "OK")
         start_server.assert_called_once_with()
         chat.assert_called_once()
+        self.assertEqual(chat.call_args.kwargs["keep_alive"], -1)
         self.assertEqual(_server_active.call_count, 1)
+
+    @patch("ollama.chat")
+    @patch.object(ollama_server, "asegurar_ollama")
+    def test_precargar_modelo_uses_infinite_keep_alive(
+        self,
+        ensure_server: Mock,
+        chat: Mock,
+    ) -> None:
+        chat.return_value = {"message": {"content": "OK"}}
+
+        ollama_server.precargar_modelo("gemma3:4b")
+
+        ensure_server.assert_called_once_with()
+        self.assertEqual(chat.call_args.kwargs["keep_alive"], -1)
+        self.assertEqual(chat.call_args.kwargs["options"]["num_predict"], 1)
 
     @patch.object(ollama_server, "iniciar_ollama")
     @patch.object(

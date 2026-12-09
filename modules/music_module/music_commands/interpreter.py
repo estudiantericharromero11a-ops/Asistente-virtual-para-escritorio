@@ -70,7 +70,7 @@ _LIST_PLAYLISTS = re.compile(
     re.IGNORECASE,
 )
 _GENERIC_PLAY = re.compile(
-    r"^(?:pon(?:me)?|reproduce|coloca|toca|activa)\s+"
+    r"^(?:pon(?:me)?|reproduce|coloca|toca|activa|busca(?:r)?|buscame)\s+"
     r"(?:(?:la|una)\s+)?(?:canci[oó]n(?:es)?|tema(?:s)?|m[uú]sica)\b"
     r"(?:\s+(?:llamada|del|de\b|que dice)\s*)?(.+?)?\s*[.!?]*$",
     re.IGNORECASE,
@@ -80,7 +80,13 @@ _LISTEN = re.compile(
     re.IGNORECASE,
 )
 _PLAY_QUERY = re.compile(
-    r"^(?:pon(?:me)?|reproduce|coloca|toca|activa|play)\s+(.+?)\s*[.!?]*$",
+    r"^(?:pon(?:me)?|reproduce|coloca|toca|activa|play|"
+    r"busca(?:r)?|buscame)\s+(.+?)\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_UNSPECIFIED_PLAY = re.compile(
+    r"^(?:pon(?:me)?|reproduce|coloca|toca|activa|play|"
+    r"busca(?:r)?|buscame)\s*[.!?]*$",
     re.IGNORECASE,
 )
 _PROFILE_LIST = re.compile(
@@ -182,8 +188,8 @@ _TASTE_CONTEXT = re.compile(
     re.IGNORECASE,
 )
 _MUSIC_ORDER_PREFIX = re.compile(
-    r"^(?:pon(?:me)?|reproduce|coloca|toca|activa|dale play a|"
-    r"quiero escuchar|despi[eé]rtame|despierta(?:me)?)\b",
+    r"^(?:pon(?:me)?|reproduce|coloca|toca|activa|busca(?:r)?|buscame|"
+    r"dale play a|quiero escuchar|despi[eé]rtame|despierta(?:me)?)\b",
     re.IGNORECASE,
 )
 _UNSUPPORTED_MUSIC_FEATURE = re.compile(
@@ -332,6 +338,13 @@ _LIST_QUEUE = re.compile(
     r"^(?:mu[eé]strame|muestra|abre|ens[eé]ñame|ver)\s+"
     r"(?:la\s+)?(?:cola|lista)(?:\s+de\s+(?:m[uú]sica|reproducci[oó]n))?"
     r"\s*[.!?]*$|^qu[eé]\s+sigue\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_QUEUE_ADD = re.compile(
+    r"^(?:pon(?:me)?|coloca|agrega|añade|anade|mete)\s+"
+    r"(?:(?:en|a)\s+(?:la\s+)?cola(?:\s+de\s+m[uú]sica)?\s+(.+?)|"
+    r"(.+?)\s+(?:en|a)\s+(?:la\s+)?cola(?:\s+de\s+m[uú]sica)?)"
+    r"\s*[.!?]*$",
     re.IGNORECASE,
 )
 _QUEUE_NEXT = re.compile(
@@ -702,6 +715,23 @@ def interpret_music_text(text: str) -> MusicCommand | None:
 
     if _LIST_QUEUE.fullmatch(normalized):
         return MusicCommand("queue_list")
+    match = _QUEUE_ADD.fullmatch(normalized)
+    if match is not None:
+        group = 1 if match.group(1) is not None else 2
+        query = re.sub(
+            r"^(?:(?:la|una)\s+)?(?:canci[oó]n|tema)\s+",
+            "",
+            _original(phrase, match, group),
+            flags=re.IGNORECASE,
+        ).strip(" \t\"'“”‘’")
+        if query:
+            mode = (
+                "taste"
+                if _TASTE_WORDS.search(query)
+                or _TASTE_CONTEXT.search(query)
+                else ""
+            )
+            return MusicCommand("queue", query, mode=mode)
     match = _QUEUE_NEXT.fullmatch(normalized)
     if match is not None:
         return MusicCommand("play_next", _original(phrase, match, 1))
@@ -900,6 +930,7 @@ def interpret_music_text(text: str) -> MusicCommand | None:
     if (
         _PERSONALIZED_PLAY.fullmatch(normalized)
         or _PERSONALIZED_SHORTCUT.fullmatch(normalized)
+        or _UNSPECIFIED_PLAY.fullmatch(normalized)
     ):
         return MusicCommand("play_personalized")
 

@@ -84,6 +84,7 @@ class MusicPlayerDialog:
         self._duration = 0.0
         self._track_title = ""
         self._track_artist = ""
+        self._layout_signature: tuple[str, str] | None = None
         self._last_volume = 70
         self._pending_volume: int | None = None
         self._pending_seek: float | None = None
@@ -474,8 +475,14 @@ class MusicPlayerDialog:
         )
         self.repeat_button.grid(row=1, column=7, **control_padding)
 
-        volume_row = self._frame(details, background="surface_alt")
-        volume_row.pack(anchor=tk.CENTER)
+        volume_row = self._frame(controls, background="surface_alt")
+        volume_row.grid(
+            row=1,
+            column=2,
+            columnspan=3,
+            padx=3,
+            pady=1,
+        )
         self.volume_low = self._button(
             volume_row,
             "−",
@@ -612,6 +619,51 @@ class MusicPlayerDialog:
         self._draw_cover()
         self._draw_progress()
         self._draw_volume()
+        if self.window.winfo_exists() and not self._closed:
+            self.window.after_idle(self._fit_to_content)
+
+    def _fit_to_content(self) -> None:
+        if self._closed or not self.window.winfo_exists():
+            return
+
+        self.window.update_idletasks()
+        left, top, right, bottom = _work_area_bounds(self.window)
+        available_width = max(1, right - left)
+        available_height = max(1, bottom - top)
+        width = min(
+            max(420, self.window.winfo_width()),
+            available_width,
+        )
+        for _ in range(3):
+            detail_width = max(180, width - 96 - 24)
+            self.title_label.configure(wraplength=detail_width)
+            self.subtitle_label.configure(wraplength=detail_width)
+            self.window.update_idletasks()
+            requested_width = max(
+                self.window.winfo_reqwidth(),
+                self.panel.winfo_reqwidth(),
+            )
+            adjusted_width = min(
+                max(420, requested_width),
+                available_width,
+            )
+            if adjusted_width == width:
+                break
+            width = adjusted_width
+
+        requested_height = max(
+            self.window.winfo_reqheight(),
+            self.panel.winfo_reqheight(),
+        )
+        height = min(max(190, requested_height), available_height)
+        minimum_width = min(max(390, requested_width), available_width)
+        minimum_height = min(max(180, requested_height), available_height)
+        self.window.minsize(minimum_width, minimum_height)
+
+        x = max(left, min(self.window.winfo_rootx(), right - width))
+        y = max(top, min(self.window.winfo_rooty(), bottom - height))
+        self.window.geometry(f"{width}x{height}+{x}+{y}")
+        self._position = (x, y)
 
     def _draw_artist_block_icon(self) -> None:
         icon = getattr(self, "_artist_block_icon", None)
@@ -762,6 +814,7 @@ class MusicPlayerDialog:
             self.subtitle_label.configure(
                 text=f"No se pudo cambiar la posición: {error}"
             )
+            self.window.after_idle(self._fit_to_content)
         else:
             self._seek_sync_after = self.window.after(
                 1500,
@@ -910,6 +963,7 @@ class MusicPlayerDialog:
             self.subtitle_label.configure(
                 text=f"No se pudo cambiar el volumen: {error}"
             )
+            self.window.after_idle(self._fit_to_content)
         else:
             if self._volume_sync_after is not None:
                 self.window.after_cancel(self._volume_sync_after)
@@ -967,10 +1021,12 @@ class MusicPlayerDialog:
                 self.subtitle_label.configure(
                     text="No se pudo actualizar el reproductor."
                 )
+                self.window.after_idle(self._fit_to_content)
         else:
             self.subtitle_label.configure(
                 text=f"No se pudo leer el reproductor: {result}"
             )
+            self.window.after_idle(self._fit_to_content)
         self._poll_after = self.window.after(250, self._request_state)
 
     def _render_state(self, state: Mapping[str, object]) -> None:
@@ -1040,11 +1096,12 @@ class MusicPlayerDialog:
             raise TypeError("El estado del reproductor contiene una cola inválida.")
         volume = int(state["volume"])
 
-        self.title_label.configure(
-            text=str(title)
+        display_title = (
+            str(title)
             if active or can_replay
             else "Nada reproduciéndose"
         )
+        self.title_label.configure(text=display_title)
         status = (
             "En pausa"
             if active and self._paused
@@ -1059,6 +1116,10 @@ class MusicPlayerDialog:
         if profile_name:
             status += f" · Perfil: {profile_name}"
         self.subtitle_label.configure(text=status)
+        layout_signature = (display_title, status)
+        if layout_signature != getattr(self, "_layout_signature", None):
+            self._layout_signature = layout_signature
+            self.window.after_idle(self._fit_to_content)
         if can_replay and not active:
             self.pause_button.configure(
                 text="↻",

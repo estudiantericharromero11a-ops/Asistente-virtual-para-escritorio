@@ -119,6 +119,7 @@ class ChatRoutingTests(unittest.TestCase):
 
         self.assertEqual(intent, MediaIntent("pause_music", ""))
         chat_ollama.assert_called_once()
+        self.assertFalse(chat_ollama.call_args.kwargs["think"])
 
     @patch(
         "modules.IA_module.intent_classifier.chat_ollama",
@@ -232,6 +233,28 @@ class ChatRoutingTests(unittest.TestCase):
         self.assertEqual(preferences.chat_model, "small-chat")
         self.assertEqual(preferences.classification_model, "small-chat")
         self.assertEqual(preferences.embedding_model, "saved-embedding")
+
+    def test_embedding_model_without_latest_tag_resolves_to_installed_model(
+        self,
+    ) -> None:
+        preferences = ModelPreferences(
+            chat_model="gemma3:270m",
+            classification_model="gemma3:270m",
+            embedding_model="embeddinggemma",
+        )
+        module = IAModule(model_preferences=preferences)
+        installed = (
+            LocalModel("gemma3:270m", ("completion",)),
+            LocalModel("embeddinggemma:latest", ("embedding",)),
+        )
+
+        with patch(
+            "modules.IA_module.adapter.list_local_models",
+            return_value=installed,
+        ):
+            module._resolve_installed_models()
+
+        self.assertEqual(preferences.embedding_model, "embeddinggemma")
 
 
 if __name__ == "__main__":

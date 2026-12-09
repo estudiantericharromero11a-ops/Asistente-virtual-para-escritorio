@@ -1,16 +1,21 @@
 """Preferencias de modelos Ollama compartidas por la aplicación."""
 
 import json
-from dataclasses import asdict, dataclass
+import math
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Literal
 
 from core.process_log import log_process
 
 OLLAMA_URL = "http://localhost:11434"
-DEFAULT_CHAT_MODEL = "gemma3:4b"
+DEFAULT_CHAT_MODEL = "gemma3:270m"
 DEFAULT_CLASSIFICATION_MODEL = DEFAULT_CHAT_MODEL
 DEFAULT_EMBEDDING_MODEL = "embeddinggemma"
+DEFAULT_TEMPERATURE = 0.7
+DEFAULT_NUM_CTX = 2048
+DEFAULT_MAX_RESPONSE_TOKENS = 700
 
 
 @dataclass
@@ -20,6 +25,9 @@ class ModelPreferences:
     chat_model: str = DEFAULT_CHAT_MODEL
     classification_model: str = DEFAULT_CLASSIFICATION_MODEL
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
+    temperature: float = DEFAULT_TEMPERATURE
+    num_ctx: int = DEFAULT_NUM_CTX
+    max_response_tokens: int = DEFAULT_MAX_RESPONSE_TOKENS
 
 
 @dataclass(frozen=True)
@@ -73,11 +81,67 @@ def validate_model_preferences(value: object) -> ModelPreferences:
         "embedding_model",
         allow_empty=True,
     )
+    temperature = settings.get("temperature", defaults.temperature)
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not math.isfinite(temperature)
+        or not 0 <= temperature <= 2
+    ):
+        raise ValueError("'temperature' debe ser un número entre 0 y 2")
+    num_ctx = _validate_integer_setting(
+        settings.get("num_ctx", defaults.num_ctx),
+        "num_ctx",
+        minimum=512,
+        maximum=32768,
+    )
+    max_response_tokens = _validate_integer_setting(
+        settings.get("max_response_tokens", defaults.max_response_tokens),
+        "max_response_tokens",
+        minimum=64,
+        maximum=4096,
+    )
     return ModelPreferences(
         chat_model=chat_model,
         classification_model=classification_model,
         embedding_model=embedding_model,
+        temperature=float(temperature),
+        num_ctx=num_ctx,
+        max_response_tokens=max_response_tokens,
     )
+
+
+def update_model_preferences(
+    target: ModelPreferences,
+    source: ModelPreferences,
+) -> None:
+    """Actualiza una instancia compartida sin romper las referencias activas."""
+    for field in fields(ModelPreferences):
+        setattr(target, field.name, getattr(source, field.name))
+
+
+def install_local_model(
+    name: str,
+    on_progress: Callable[[str, int | None, int | None], None] | None = None,
+) -> None:
+    """Descarga un modelo desde Ollama e informa el progreso si se solicita."""
+    model_name = _validate_model_name(name, "model_name")
+    import ollama
+
+    from modules.IA_module.ollama_server import asegurar_ollama
+
+    asegurar_ollama()
+    progress_stream = ollama.pull(model_name, stream=True)
+    for progress in progress_stream:
+        if on_progress is None:
+            continue
+        completed = getattr(progress, "completed", None)
+        total = getattr(progress, "total", None)
+        on_progress(
+            str(getattr(progress, "status", "Descargando")),
+            completed if isinstance(completed, int) else None,
+            total if isinstance(total, int) else None,
+        )
 
 
 def load_model_preferences(path: Path | None = None) -> ModelPreferences:
@@ -175,6 +239,20 @@ def models_for_role(
     return tuple(model for model in models if model.supports(role))
 
 
+def resolve_installed_model_name(
+    name: str,
+    models: tuple[LocalModel, ...],
+    role: Literal["chat", "classification", "embedding"],
+) -> str | None:
+    """Devuelve el nombre local que coincide, incluido el alias implícito :latest."""
+    for model in models_for_role(models, role):
+        if model.name == name or (
+            model.name.endswith(":latest") and model.name[:-7] == name
+        ) or (name.endswith(":latest") and name[:-7] == model.name):
+            return model.name
+    return None
+
+
 def _validate_model_name(
     value: object,
     key: str,
@@ -184,9 +262,29 @@ def _validate_model_name(
     if not isinstance(value, str):
         raise ValueError(f"'{key}' debe ser texto")
     model_name = value.strip()
-    if (not model_name and not allow_empty) or len(model_name) > 256:
+    if (
+        (not model_name and not allow_empty)
+        or len(model_name) > 256
+        or any(character.isspace() or ord(character) < 32 for character in model_name)
+    ):
         raise ValueError(f"El modelo '{key}' no es válido")
     return model_name
+
+
+def _validate_integer_setting(
+    value: object,
+    key: str,
+    *,
+    minimum: int,
+    maximum: int,
+) -> int:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or not minimum <= value <= maximum
+    ):
+        raise ValueError(f"'{key}' debe ser un entero entre {minimum} y {maximum}")
+    return value
 
 
 def _fetch_model_capabilities(name: str) -> list[str]:

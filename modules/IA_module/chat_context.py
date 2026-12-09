@@ -2,10 +2,16 @@
 """Gestión del historial de conversación y comunicación con Ollama."""
 
 from collections.abc import Callable
+import re
+import unicodedata
 
 from core.contracts import ModuleRequest, ModuleResponse
 from modules.memory_module import Memory, MemoryEmbeddingError, MemoryModule
-from modules.model_settings import ModelPreferences, load_model_preferences
+from modules.model_settings import (
+    DEFAULT_MAX_RESPONSE_TOKENS,
+    ModelPreferences,
+    load_model_preferences,
+)
 
 from core.process_log import log_process
 from .ollama_server import chat_ollama
@@ -92,6 +98,7 @@ class ContextoChat:
         self.memoria = memoria
         self.model_preferences = model_preferences or load_model_preferences()
         self.memory_dispatcher = memory_dispatcher
+        self._cache_respuestas: dict[str, str] = {}
 
     def mensaje_inicial(self):
         """Genera y almacena el mensaje de bienvenida del asistente.
@@ -114,9 +121,18 @@ class ContextoChat:
         respuesta = chat_ollama(
             model=self.model_preferences.chat_model,
             messages=self._preparar_mensajes(mensaje, politica),
-            options={"num_predict": politica.max_tokens},
+            think=False,
+            options={
+                "num_predict": self._max_tokens_for(politica),
+                "num_ctx": self.model_preferences.num_ctx,
+                "temperature": self.model_preferences.temperature,
+            },
         )
         contenido = respuesta["message"]["content"]
+        if not contenido.strip():
+            raise RuntimeError(
+                "Ollama no devolvió texto visible para el mensaje de bienvenida."
+            )
         self.historial.extend((mensaje, {"role": "assistant", "content": contenido}))
         return contenido
 
@@ -131,6 +147,24 @@ class ContextoChat:
             None. La respuesta se envía al callback y se añade al historial.
         """
         mensaje = {"role": "user", "content": texto}
+
+        clave_cache = self._normalizar_cache(texto)
+        if clave_cache in self._cache_respuestas:
+            respuesta_cache = self._cache_respuestas[clave_cache]
+            mostrar(respuesta_cache)
+            self.historial.extend(
+                (mensaje, {"role": "assistant", "content": respuesta_cache})
+            )
+            return
+
+        respuesta_directa = self._respuesta_directa(texto)
+        if respuesta_directa is not None:
+            mostrar(respuesta_directa)
+            self.historial.extend(
+                (mensaje, {"role": "assistant", "content": respuesta_directa})
+            )
+            self._guardar_cache(clave_cache, respuesta_directa)
+            return
 
         es_comando, modo = detectar_comando_personalidad(texto)
         if es_comando:
@@ -162,7 +196,12 @@ class ContextoChat:
             model=self.model_preferences.chat_model,
             messages=self._preparar_mensajes(mensaje, politica, recuerdos),
             stream=True,
-            options={"num_predict": politica.max_tokens},
+            think=False,
+            options={
+                "num_predict": self._max_tokens_for(politica),
+                "num_ctx": self.model_preferences.num_ctx,
+                "temperature": self.model_preferences.temperature,
+            },
         )
         try:
             for fragmento in iterador:
@@ -178,9 +217,58 @@ class ContextoChat:
                 cerrar()
 
         respuesta = "".join(partes)
+        if not respuesta.strip() and not self.control_generacion.esta_detenida():
+            raise RuntimeError(
+                "Ollama no devolvió texto visible para el modelo de conversación."
+            )
         self.historial.extend(
             (mensaje, {"role": "assistant", "content": respuesta})
         )
+
+    @staticmethod
+    def _normalizar_cache(texto: str) -> str:
+        normalizado = unicodedata.normalize("NFKD", texto.strip().casefold())
+        sin_acentos = "".join(
+            caracter
+            for caracter in normalizado
+            if not unicodedata.combining(caracter)
+        )
+        return re.sub(r"\s+", " ", sin_acentos)
+
+    def _guardar_cache(self, clave: str, respuesta: str) -> None:
+        if not respuesta:
+            return
+        if len(self._cache_respuestas) >= 32:
+            self._cache_respuestas.pop(next(iter(self._cache_respuestas)))
+        self._cache_respuestas[clave] = respuesta
+
+    def _max_tokens_for(self, politica: PoliticaRespuesta) -> int:
+        ratio = (
+            self.model_preferences.max_response_tokens
+            / DEFAULT_MAX_RESPONSE_TOKENS
+        )
+        return max(32, round(politica.max_tokens * ratio))
+
+    @staticmethod
+    def _respuesta_directa(texto: str) -> str | None:
+        clave = ContextoChat._normalizar_cache(texto)
+        saludos = {
+            "hola",
+            "hola thania",
+            "buenos dias",
+            "buenos dias thania",
+            "buenas tardes",
+            "buenas tardes thania",
+            "buenas noches",
+            "buenas noches thania",
+            "como estas",
+            "como estas thania",
+        }
+        if clave in saludos:
+            return "Hola. ¿En qué puedo ayudarte?"
+        if clave in {"gracias", "muchas gracias", "gracias thania"}:
+            return "Con gusto. Aquí estoy si necesitas algo más."
+        return None
 
     def _buscar_recuerdos(self, texto: str, *, limit: int) -> list[Memory]:
         if self.memory_dispatcher is not None:
@@ -272,7 +360,7 @@ class ContextoChat:
             )
         return [
             {"role": "system", "content": instrucciones_sistema},
-            *self.historial[1:],
+            *self.historial[-12:],
             mensaje,
         ]
 

@@ -11,6 +11,7 @@ from core.contracts import ModuleRequest
 from core.core import Core
 from modules.memory_module import MemoryEmbeddingError, MemoryModule
 from modules.memory_module.database import MemoryDatabase
+from modules.model_settings import ModelPreferences
 from requests import HTTPError
 
 
@@ -56,11 +57,11 @@ class MemoryModuleTests(unittest.TestCase):
         self.assertAlmostEqual(matches[0].similarity or 0, 1.0)
         self.assertEqual(
             self.embedder.call_args_list[0].args[0],
-            "title: none | text: Estoy aprendiendo Python.",
+            "Estoy aprendiendo Python.",
         )
         self.assertEqual(
             self.embedder.call_args_list[2].args[0],
-            "task: search result | query: Quiero escribir código",
+            "Quiero escribir código",
         )
 
         memories = self.module._database.list_memories()
@@ -78,7 +79,7 @@ class MemoryModuleTests(unittest.TestCase):
 
         self.assertEqual(
             self.embedder.call_args_list[-1].args[0],
-            f"task: search result | query: {'x' * 2000}",
+            "x" * 2000,
         )
 
     def test_module_can_be_started_and_dispatched_by_the_core(self) -> None:
@@ -210,7 +211,7 @@ class MemoryModuleTests(unittest.TestCase):
             matches = newer.search("Quiero escribir código")
             self.assertEqual([memory.id for memory in matches], [saved.id])
             batch_embedder.assert_called_once_with(
-                ["title: none | text: Estoy aprendiendo Python."],
+                ["Estoy aprendiendo Python."],
                 "test-embeddings-v2",
             )
         finally:
@@ -228,11 +229,54 @@ class MemoryModuleTests(unittest.TestCase):
             self.assertEqual([memory.id for memory in matches], [saved.id])
             self.assertEqual(self.embedder.call_count, 1)
             self.assertIn(
-                "task: search result | query: Quiero escribir código",
+                "Quiero escribir código",
                 self.embedder.call_args.args[0],
             )
         finally:
             original.stop()
+
+    def test_embeddinggemma_uses_its_recommended_task_prefixes(self) -> None:
+        embedding = Mock(return_value=(1.0, 0.0, 0.0))
+        module = MemoryModule(
+            MemoryDatabase(":memory:"),
+            embedding_model="embeddinggemma:latest",
+            embedder=embedding,
+        )
+        module.start()
+        try:
+            module.remember("Dato importante")
+            module.search("Consulta")
+        finally:
+            module.stop()
+
+        self.assertEqual(
+            [call.args[0] for call in embedding.call_args_list],
+            [
+                "title: none | text: Dato importante",
+                "task: search result | query: Consulta",
+            ],
+        )
+
+    def test_embedding_model_preference_changes_apply_without_restart(self) -> None:
+        preferences = ModelPreferences(embedding_model="first-embedder")
+        embedder = Mock(return_value=(1.0, 0.0, 0.0))
+        module = MemoryModule(
+            MemoryDatabase(":memory:"),
+            model_preferences=preferences,
+            embedder=embedder,
+        )
+        module.start()
+        try:
+            preferences.embedding_model = "second-embedder"
+            module.remember("Dato nuevo")
+            preferences.embedding_model = ""
+            self.assertEqual(module.search("Consulta"), [])
+            with self.assertRaises(MemoryEmbeddingError):
+                module.remember("Otro dato")
+        finally:
+            module.stop()
+
+        embedder.assert_called_once_with("Dato nuevo", "second-embedder")
 
     def test_reindex_sends_embeddings_in_batches_of_32(self) -> None:
         for index in range(33):

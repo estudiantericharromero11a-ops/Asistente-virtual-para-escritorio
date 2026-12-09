@@ -73,7 +73,7 @@ class ModuleDispatcher:
                 log_process(
                     "core.dispatcher",
                     f"Error en '{module_id}.{request.action}': "
-                    f"{type(error).__name__}",
+                    f"{type(error).__name__}: {error}",
                     status="ERROR",
                 )
                 raise

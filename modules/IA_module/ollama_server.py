@@ -137,6 +137,7 @@ def chat_ollama(**kwargs: object) -> object:
     asegurar_ollama()
     import ollama
 
+    kwargs.setdefault("keep_alive", -1)
     try:
         return ollama.chat(**kwargs)
     except Exception:
@@ -157,6 +158,27 @@ def chat_ollama(**kwargs: object) -> object:
                 f"esté disponible en {URL} y que el modelo '{model}' "
                 "esté instalado."
             ) from retry_error
+
+
+def precargar_modelo(model: str) -> None:
+    """Mantiene un modelo cargado hasta el cierre de THANIA."""
+    asegurar_ollama()
+    import ollama
+
+    log_process("ollama.model", f"Cargando modelo '{model}'", status="RUN")
+    try:
+        ollama.chat(
+            model=model,
+            messages=[{"role": "user", "content": "Responde solo: OK"}],
+            stream=False,
+            keep_alive=-1,
+            options={"temperature": 0, "num_predict": 1, "num_ctx": 512},
+        )
+    except Exception as error:
+        raise RuntimeError(
+            f"No se pudo precargar el modelo de IA '{model}'"
+        ) from error
+    log_process("ollama.model", f"Modelo '{model}' listo y activo", status="OK")
 
 
 def detener_ollama(proceso: subprocess.Popen | None = None) -> None:

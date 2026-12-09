@@ -228,6 +228,7 @@ def _detectar_intencion_media(
             {"role": "user", "content": texto_para_modelo},
         ],
         format=_FORMATO_INTENCION,
+        think=False,
         options={"temperature": 0, "num_predict": 120, "num_ctx": 2048},
     )
     contenido = resultado["message"]["content"]

@@ -15,12 +15,14 @@ un dataclass inmutable con:
 
 | Nivel | Objetivo aproximado | `num_predict` |
 | --- | ---: | ---: |
-| `breve` | 350 caracteres | 130 |
-| `normal` | 2200 caracteres | 800 |
-| `detallada` | 5000 caracteres | 1800 |
+| `breve` | 350 caracteres | 64 |
+| `normal` | 2200 caracteres | 320 |
+| `detallada` | 5000 caracteres | 700 |
 
 El límite de tokens no garantiza que la respuesta resultante tenga una cantidad
-exacta de caracteres.
+exacta de caracteres. En **Modelos de IA**, el límite máximo configurable
+escala proporcionalmente los límites por nivel; temperatura y tamaño de
+contexto también se toman de esas preferencias y se aplican al siguiente turno.
 
 ## Selección con `graduar_respuesta(mensaje)`
 

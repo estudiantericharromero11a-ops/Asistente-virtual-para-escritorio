@@ -45,6 +45,7 @@ class CoreTests(unittest.TestCase):
             [call.kwargs.get("status") for call in dispatch_log.call_args_list],
             ["ERROR"],
         )
+        self.assertIn("RuntimeError: unavailable", dispatch_log.call_args.args[1])
 
     def test_payloads_are_copied_and_read_only(self) -> None:
         original = {"value": "before"}

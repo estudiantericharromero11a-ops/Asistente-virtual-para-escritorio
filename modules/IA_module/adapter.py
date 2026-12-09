@@ -10,6 +10,7 @@ from modules.model_settings import (
     list_local_models,
     load_model_preferences,
     models_for_role,
+    resolve_installed_model_name,
 )
 
 if __package__:
@@ -95,14 +96,18 @@ class IAModule:
             )
             return
 
-        chat_models = models_for_role(installed, "chat")
-        if not chat_models:
-            raise RuntimeError(
-                "Ollama no tiene modelos de conversación instalados. "
-                "Instala uno con 'ollama pull <modelo>' y vuelve a iniciar THANIA."
-            )
-        chat_names = {model.name for model in chat_models}
-        if self._model_preferences.chat_model not in chat_names:
+        resolved_chat = resolve_installed_model_name(
+            self._model_preferences.chat_model,
+            installed,
+            "chat",
+        )
+        if resolved_chat is None:
+            chat_models = models_for_role(installed, "chat")
+            if not chat_models:
+                raise RuntimeError(
+                    "Ollama no tiene modelos de conversación instalados. "
+                    "Instala uno con 'ollama pull <modelo>' y vuelve a iniciar THANIA."
+                )
             previous = self._model_preferences.chat_model
             self._model_preferences.chat_model = chat_models[0].name
             log_process(
@@ -111,10 +116,12 @@ class IAModule:
                 f"'{self._model_preferences.chat_model}' en esta sesión",
                 status="WARN",
             )
-
-        classification_models = models_for_role(installed, "classification")
-        classification_names = {model.name for model in classification_models}
-        if self._model_preferences.classification_model not in classification_names:
+        resolved_classification = resolve_installed_model_name(
+            self._model_preferences.classification_model,
+            installed,
+            "classification",
+        )
+        if resolved_classification is None:
             self._model_preferences.classification_model = (
                 self._model_preferences.chat_model
             )
@@ -125,13 +132,12 @@ class IAModule:
                 status="WARN",
             )
 
-        embedding_names = {
-            model.name for model in models_for_role(installed, "embedding")
-        }
-        if (
-            self._model_preferences.embedding_model
-            and self._model_preferences.embedding_model not in embedding_names
-        ):
+        resolved_embedding = resolve_installed_model_name(
+            self._model_preferences.embedding_model,
+            installed,
+            "embedding",
+        ) if self._model_preferences.embedding_model else None
+        if self._model_preferences.embedding_model and resolved_embedding is None:
             log_process(
                 "ia.adapter",
                 "El modelo de embeddings configurado no está instalado; elige "
@@ -331,14 +337,13 @@ class IAModule:
         return self._memoria.handle(request, emit=None)
 
     def stop(self) -> None:
-        """Cierra Ollama y elimina su servidor al terminar la aplicación.
+        """Descarga el adaptador sin cerrar Ollama durante la sesión.
 
         Returns:
             None.
         """
         log_process("ia.adapter", "Cerrando el módulo de inteligencia artificial", status="RUN")
         self._control_generacion.solicitar_detencion()
-        if self._proceso is not None:
-            detener_ollama(self._proceso)
-        self._proceso = None
+        # Ollama y keep_alive=-1 mantienen el modelo cargado. detener_ollama
+        # se ejecuta una sola vez al cerrar THANIA desde application.bootstrap.
         log_process("ia.adapter", "Módulo de inteligencia artificial cerrado", status="OK")

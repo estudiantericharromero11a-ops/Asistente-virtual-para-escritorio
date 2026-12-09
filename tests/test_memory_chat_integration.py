@@ -17,6 +17,7 @@ class MemoryChatIntegrationTests(unittest.TestCase):
         module = IAModule()
         context = Mock()
         module._contexto = context
+        module._proceso = Mock()
 
         with (
             patch("modules.IA_module.adapter.detener_ollama") as stop_ollama,

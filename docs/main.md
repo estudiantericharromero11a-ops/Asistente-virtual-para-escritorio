@@ -16,7 +16,10 @@ las fábricas diferidas de módulos.
    muestra en el chat y la interfaz no habilita la entrada.
 4. Memoria y música se crean al primer despacho y se detienen tras dos minutos
    sin solicitudes; música informa si mantiene reproducción o cola activa.
-5. Al cerrar, `core.stop()` rechaza nuevas solicitudes, espera a que terminen
+5. Ollama recibe `keep_alive=-1` para mantener los modelos cargados durante toda
+   la sesión. Descargar IA por inactividad no detiene el servidor ni vacía su
+   modelo; conserva el contexto conversacional para reutilizarlo.
+6. Al cerrar, `core.stop()` rechaza nuevas solicitudes, espera a que terminen
    los despachos síncronos activos, cancela temporizadores y detiene los módulos;
    el lanzador también detiene el servidor Ollama si lo inició él.
    Un servidor que ya estaba ejecutándose antes de abrir THANIA no se detiene.

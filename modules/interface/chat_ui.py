@@ -27,7 +27,11 @@ from modules.interface.theme import (
     contrast_feedback,
     correct_contrast_color,
 )
-from modules.model_settings import ModelPreferences, load_model_preferences
+from modules.model_settings import (
+    ModelPreferences,
+    load_model_preferences,
+    update_model_preferences,
+)
 
 if TYPE_CHECKING:
     from modules.interface.model_settings_dialog import ModelSettingsDialog
@@ -124,6 +128,7 @@ class ChatUI:
         self.music_library_provider = music_library_provider
         self.model_preferences = model_preferences or load_model_preferences()
         self._active_chat_model = self.model_preferences.chat_model
+        self._model_label: tk.Label | None = None
         self.cola: queue.Queue[tuple[str, object]] = queue.Queue()
         self.ocupado = False
         self._notificaciones_pendientes: list[str] = []
@@ -381,6 +386,7 @@ class ChatUI:
             pady=7,
         )
         modelo.pack(side=tk.LEFT)
+        self._model_label = modelo
         tk.Label(
             fila,
             text="●  Local",
@@ -846,7 +852,11 @@ class ChatUI:
         self,
         preferences: ModelPreferences,
     ) -> None:
-        self.model_preferences = preferences
+        update_model_preferences(self.model_preferences, preferences)
+        self._active_chat_model = self.model_preferences.chat_model
+        model_label = getattr(self, "_model_label", None)
+        if model_label is not None:
+            model_label.configure(text=self._active_chat_model)
 
     def _cerrar_ajustes_modelos(self) -> None:
         self._dialogo_modelos = None

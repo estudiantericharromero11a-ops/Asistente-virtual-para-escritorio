@@ -23,11 +23,12 @@ semántica. Para habilitarla con el modelo predeterminado, instálalo:
 ollama pull embeddinggemma
 ```
 
-El módulo usa los prefijos de consulta y documento recomendados por
-[EmbeddingGemma](https://gemma.ai/models/embeddinggemma/model-card-v1/) para
-que el vector de la pregunta se compare con el de cada recuerdo. Las consultas
-de más de 2000 caracteres se recortan para respetar el límite de entrada del
-modelo.
+El módulo admite cualquier modelo local que Ollama anuncie con capacidad
+`embedding`; no está limitado a Gemma. Usa los prefijos de consulta y documento
+recomendados por [EmbeddingGemma](https://gemma.ai/models/embeddinggemma/model-card-v1/)
+solo cuando se selecciona esa familia. Otros modelos reciben el texto sin esos
+prefijos específicos. Las consultas de más de 2000 caracteres se recortan para
+respetar el límite de entrada del modelo.
 
 Si el modelo no está disponible, los comandos que necesiten embeddings
 informan el error; la conversación normal continúa sin recuerdos cuando falla

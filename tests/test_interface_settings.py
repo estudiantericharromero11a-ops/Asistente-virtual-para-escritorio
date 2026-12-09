@@ -880,6 +880,33 @@ class InterfaceSettingsTests(unittest.TestCase):
 
         dialog.window.geometry.assert_called_once_with("+1488+913")
 
+    def test_music_dialog_fits_content_and_keeps_window_inside_work_area(self) -> None:
+        dialog = object.__new__(MusicPlayerDialog)
+        dialog.window = Mock()
+        dialog.window.winfo_exists.return_value = True
+        dialog.window.winfo_width.return_value = 420
+        dialog.window.winfo_reqwidth.return_value = 510
+        dialog.window.winfo_reqheight.return_value = 290
+        dialog.window.winfo_rootx.return_value = 1500
+        dialog.window.winfo_rooty.return_value = 900
+        dialog.panel = Mock()
+        dialog.panel.winfo_reqwidth.return_value = 500
+        dialog.panel.winfo_reqheight.return_value = 280
+        dialog.title_label = Mock()
+        dialog.subtitle_label = Mock()
+        dialog._closed = False
+
+        with patch(
+            "modules.interface.music_player_dialog._work_area_bounds",
+            return_value=(0, 0, 1600, 900),
+        ):
+            dialog._fit_to_content()
+
+        dialog.title_label.configure.assert_called_with(wraplength=390)
+        dialog.subtitle_label.configure.assert_called_with(wraplength=390)
+        dialog.window.minsize.assert_called_once_with(510, 290)
+        dialog.window.geometry.assert_called_once_with("510x290+1090+610")
+
     def test_music_dialog_schedules_state_drain_for_every_poll(self) -> None:
         dialog = object.__new__(MusicPlayerDialog)
         dialog._closed = False

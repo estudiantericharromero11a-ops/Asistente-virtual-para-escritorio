@@ -46,6 +46,7 @@ class MemoryModule:
         batch_embedder: BatchEmbeddingFunction | None = None,
     ) -> None:
         self._database = database or MemoryDatabase()
+        self._model_preferences = model_preferences
         if model_preferences is not None:
             embedding_model = model_preferences.embedding_model
         elif embedding_model is None:
@@ -74,7 +75,7 @@ class MemoryModule:
         texto = _validate_text(query, "La consulta", max_length=None)
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             raise ValueError("El límite de recuerdos debe ser un entero positivo")
-        model = self._embedding_model
+        model = self._selected_embedding_model()
         if model is None:
             return []
         missing = self._database.memories_without_embedding(model)
@@ -219,11 +220,7 @@ class MemoryModule:
         is_query: bool,
     ) -> tuple[float, ...]:
         model = self._require_embedding_model()
-        embedding_input = (
-            f"task: search result | query: {text}"
-            if is_query
-            else f"title: none | text: {text}"
-        )
+        embedding_input = _embedding_input(text, model, is_query=is_query)
         try:
             values = self._embedder(embedding_input, model)
         except MemoryEmbeddingError:
@@ -257,7 +254,10 @@ class MemoryModule:
         contents: Sequence[str],
         model: str,
     ) -> list[tuple[float, ...]]:
-        prepared = [f"title: none | text: {content}" for content in contents]
+        prepared = [
+            _embedding_input(content, model, is_query=False)
+            for content in contents
+        ]
         if self._batch_embedder is None:
             return [
                 self._create_embedding(content, is_query=False)
@@ -278,11 +278,17 @@ class MemoryModule:
         return [_normalize_embedding(vector) for vector in vectors]
 
     def _require_embedding_model(self) -> str:
-        if self._embedding_model is None:
+        model = self._selected_embedding_model()
+        if model is None:
             raise MemoryEmbeddingError(
                 "La memoria semántica está desactivada. Elige un modelo de "
                 "embeddings en Ajustes de IA."
             )
+        return model
+
+    def _selected_embedding_model(self) -> str | None:
+        if self._model_preferences is not None:
+            return self._model_preferences.embedding_model or None
         return self._embedding_model
 
 
@@ -356,6 +362,15 @@ def _request_embeddings(
             "La respuesta de Ollama no contiene un embedding válido."
         )
     return embeddings
+
+
+def _embedding_input(text: str, model: str, *, is_query: bool) -> str:
+    model_name = model.casefold().rsplit("/", maxsplit=1)[-1]
+    if not model_name.startswith("embeddinggemma"):
+        return text
+    if is_query:
+        return f"task: search result | query: {text}"
+    return f"title: none | text: {text}"
 
 
 def _normalize_embedding(values: Sequence[float]) -> tuple[float, ...]:

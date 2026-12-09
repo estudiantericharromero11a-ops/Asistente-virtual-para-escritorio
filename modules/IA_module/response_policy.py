@@ -35,7 +35,7 @@ _POLITICAS = {
     NivelRespuesta.BREVE: PoliticaRespuesta(
         nivel=NivelRespuesta.BREVE,
         max_caracteres=350,
-        max_tokens=130,
+        max_tokens=64,
         instrucciones=(
             "Responde de forma directa y breve, en una a tres frases, "
             "con un objetivo de hasta unos 350 caracteres."
@@ -44,7 +44,7 @@ _POLITICAS = {
     NivelRespuesta.NORMAL: PoliticaRespuesta(
         nivel=NivelRespuesta.NORMAL,
         max_caracteres=2200,
-        max_tokens=800,
+        max_tokens=320,
         instrucciones=(
             "Ajusta la extensión a la pregunta. Como referencia, una "
             "respuesta normal puede ocupar hasta unos 2200 caracteres. "
@@ -55,7 +55,7 @@ _POLITICAS = {
     NivelRespuesta.DETALLADA: PoliticaRespuesta(
         nivel=NivelRespuesta.DETALLADA,
         max_caracteres=5000,
-        max_tokens=1800,
+        max_tokens=700,
         instrucciones=(
             "Desarrolla todos los aspectos relevantes de la solicitud. "
             "Separa las distintas preguntas, añade ejemplos o código cuando "

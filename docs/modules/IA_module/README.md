@@ -14,8 +14,10 @@ encolar canciones se mantienen en el flujo conversacional en lugar de tratarse
 como órdenes de reproducción.
 
 Los modelos se configuran por función desde **Modelos de IA** en la interfaz:
-conversación, clasificación de intenciones/ofertas y embeddings. El selector
-muestra los modelos locales que Ollama anuncia como compatibles. Si el modelo
+conversación, clasificación de intenciones/ofertas y embeddings. El panel
+permite instalar modelos con Ollama y ajustar temperatura, contexto y longitud
+de respuestas; los cambios aplican sin reiniciar. El selector muestra los
+modelos locales que Ollama anuncia como compatibles. Si el modelo
 de conversación configurado ya no está instalado, el inicio usa uno compatible
 disponible durante esa sesión y lo registra en el log; el usuario puede guardar
 la selección desde la interfaz.

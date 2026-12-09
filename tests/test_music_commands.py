@@ -482,9 +482,48 @@ class MusicCommandTests(unittest.TestCase):
                     MusicCommand("play_personalized"),
                 )
 
+    def test_incomplete_play_and_search_phrases_start_personalized_music(self) -> None:
+        for phrase in (
+            "Thania, reproduce",
+            "Thania, pon",
+            "Thania, coloca",
+            "Thania, busca canción",
+            "Thania, buscar música",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(
+                    interpret_music_text(phrase),
+                    MusicCommand("play_personalized"),
+                )
+
+    def test_search_song_phrases_play_the_requested_title(self) -> None:
+        for phrase in (
+            "Thania, busca canción Too Sweet",
+            "Thania, busca una canción llamada Too Sweet",
+            "Thania, buscar Too Sweet",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(
+                    interpret_music_text(phrase),
+                    MusicCommand("play", "Too Sweet"),
+                )
+
     def test_queue_requests_are_recognized_without_consuming_chat_text(self) -> None:
         examples = {
             "muéstrame la cola": MusicCommand("queue_list"),
+            "coloca en cola la canción 'Too Sweet'": MusicCommand(
+                "queue",
+                "Too Sweet",
+            ),
+            "pon Too Sweet en la cola": MusicCommand(
+                "queue",
+                "Too Sweet",
+            ),
+            "coloca en cola música que me guste": MusicCommand(
+                "queue",
+                "música que me guste",
+                mode="taste",
+            ),
             "pon Despacito de primera": MusicCommand(
                 "queue_move_title",
                 "Despacito",

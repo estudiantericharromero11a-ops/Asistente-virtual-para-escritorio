@@ -27,8 +27,9 @@ Los tokens, paletas y reglas de contraste se centralizan en
 - Abrir el chat inicialmente en 900 × 560 píxeles. El tamaño y la posición se
   recuerdan por separado para el chat, Ajustes de interfaz, Ajustes de música,
   Modelos de IA, el reproductor flotante y los resultados de música. Redimensiona
-  o mueve las ventanas que lo permitan; el reproductor conserva su tamaño
-  compacto. Usa **Restablecer ventanas** para volver a los valores
+  o mueve las ventanas que lo permitan; el reproductor ajusta su tamaño para
+  mantener visibles los controles al cambiar la tipografía o mostrar títulos
+  largos. Usa **Restablecer ventanas** para volver a los valores
   predeterminados.
 
 ## Rendimiento y límites de la interfaz
@@ -47,14 +48,15 @@ módulos. No se crean procesos separados para construir o actualizar widgets,
 porque Tkinter debe manipularse desde su hilo de interfaz.
 
 El botón **Modelos de IA** abre otro panel para elegir modelos Ollama
-instalados para conversación, clasificación y memoria semántica. Las
-preferencias se guardan en `%USERPROFILE%\.thania\models.json` y se aplican
-al reiniciar. Al cambiar el modelo de embeddings, los vectores que falten se
-generan al realizar la primera búsqueda; `/memoria reindexar` permite forzar
-su regeneración manual. El campo de embeddings puede quedar vacío para
-desactivar la memoria semántica sin borrar los recuerdos almacenados. El
-selector valida la capacidad de embeddings declarada por Ollama, pero no
-estima la RAM o VRAM disponible en el equipo.
+instalados para conversación, clasificación y memoria semántica. El panel
+también descarga modelos de Ollama mostrando el progreso y permite cambiar
+temperatura, tamaño de contexto y longitud máxima de respuesta. Las
+preferencias se guardan en `%USERPROFILE%\.thania\models.json` y los cambios
+se aplican a los siguientes mensajes sin reiniciar. Los modelos instalados
+pueden seleccionarse por sus capacidades anunciadas por Ollama. El campo de
+embeddings puede quedar vacío para desactivar la memoria semántica sin borrar
+los recuerdos almacenados. El selector valida que Ollama anuncie la capacidad
+`embedding`, pero no estima la RAM o VRAM disponible en el equipo.
 
 La sección **Música** de **Ajustes de interfaz** ofrece controles rápidos para
 pausar, reanudar, volver a la canción anterior, repetir la canción actual,
