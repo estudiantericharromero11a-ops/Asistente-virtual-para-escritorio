@@ -1,9 +1,11 @@
 """Pruebas del parser y el intérprete musical independiente."""
 
 import unittest
+from unittest.mock import Mock, patch
 
 from modules.music_module.music_commands import (
     MusicCommand,
+    interpret_compound_music_commands,
     interpret_music_text,
     parse_music_command,
 )
@@ -11,6 +13,212 @@ from modules.music_module.music_commands.models import MusicTasteAdjustment
 
 
 class MusicCommandTests(unittest.TestCase):
+    def test_history_management_and_metrics_commands_are_recognized(self) -> None:
+        self.assertEqual(
+            parse_music_command("/music history clear"),
+            MusicCommand("history_clear"),
+        )
+        self.assertEqual(
+            parse_music_command("/music history clear confirm"),
+            MusicCommand("history_clear", mode="confirmed"),
+        )
+        self.assertEqual(
+            parse_music_command("/music metrics"),
+            MusicCommand("listening_metrics"),
+        )
+        self.assertEqual(
+            interpret_music_text("borra el historial de música"),
+            MusicCommand("history_clear"),
+        )
+        self.assertEqual(
+            interpret_music_text("muéstrame las métricas de escucha"),
+            MusicCommand("listening_metrics"),
+        )
+
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={"message": {"content": '{"command":"/favorites"}'}},
+    )
+    def test_fuzzy_music_request_is_translated_to_a_supported_command(
+        self,
+        chat_ollama: Mock,
+    ) -> None:
+        command = interpret_music_text("porfa muestrame mis favorittos")
+
+        self.assertEqual(command, MusicCommand("favorite_list"))
+        chat_ollama.assert_called_once()
+        self.assertEqual(
+            chat_ollama.call_args.kwargs["messages"][1]["content"],
+            "porfa muestrame mis favorittos",
+        )
+        command_instructions = chat_ollama.call_args.kwargs["messages"][0]["content"]
+        self.assertIn("/playlist rename", command_instructions)
+        self.assertIn("/music metrics", command_instructions)
+
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={"message": {"content": '{"command":"/play música"}'}},
+    )
+    def test_short_typo_in_generic_play_request_starts_personalized_music(
+        self,
+        chat_ollama: Mock,
+    ) -> None:
+        command = interpret_music_text("pom musica")
+
+        self.assertEqual(command, MusicCommand("play_personalized"))
+        chat_ollama.assert_called_once()
+
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={"message": {"content": '{"command":""}'}},
+    )
+    def test_how_to_question_is_not_executed_as_a_music_command(
+        self,
+        chat_ollama: Mock,
+    ) -> None:
+        self.assertIsNone(
+            interpret_music_text("¿Cómo agrego música a una playlist?")
+        )
+        chat_ollama.assert_not_called()
+
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={"message": {"content": '{"command":""}'}},
+    )
+    def test_music_player_explanation_is_left_for_chat(
+        self,
+        chat_ollama: Mock,
+    ) -> None:
+        self.assertIsNone(
+            interpret_music_text(
+                "dime en 5 lineas como funciona tu reproductor de musica"
+            )
+        )
+        chat_ollama.assert_not_called()
+
+    def test_compound_play_and_queue_are_parsed_in_original_order(self) -> None:
+        self.assertEqual(
+            interpret_compound_music_commands(
+                "coloca coqueta de bochi de rock y pon en cola to sweet"
+            ),
+            (
+                MusicCommand("play", "coqueta de bochi de rock"),
+                MusicCommand("queue", "to sweet"),
+            ),
+        )
+        self.assertEqual(
+            interpret_compound_music_commands(
+                "reproduce to sweet y añade en cola a coqueta de bochi de rock"
+            ),
+            (
+                MusicCommand("play", "to sweet"),
+                MusicCommand("queue", "coqueta de bochi de rock"),
+            ),
+        )
+
+    def test_compound_play_and_open_player_are_parsed_in_original_order(self) -> None:
+        self.assertEqual(
+            interpret_compound_music_commands(
+                "reproduce música y abre el reproductor de música"
+            ),
+            (
+                MusicCommand("play_personalized"),
+                MusicCommand("player_show"),
+            ),
+        )
+        self.assertEqual(
+            interpret_music_text("abre el reproductor de música"),
+            MusicCommand("player_show"),
+        )
+        self.assertEqual(
+            interpret_music_text("cierra el reproductor de música"),
+            MusicCommand("player_hide"),
+        )
+
+    def test_compound_mixes_natural_and_slash_commands_in_order(self) -> None:
+        self.assertEqual(
+            interpret_compound_music_commands(
+                "pon música; /volume down; pausa la música; /player hide"
+            ),
+            (
+                MusicCommand("play_personalized"),
+                MusicCommand("volume_down"),
+                MusicCommand("pause"),
+                MusicCommand("player_hide"),
+            ),
+        )
+
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={"message": {"content": '{"command":"/favorites"}'}},
+    )
+    def test_compound_uses_model_only_for_unresolved_clause(
+        self,
+        chat_ollama: Mock,
+    ) -> None:
+        self.assertEqual(
+            interpret_compound_music_commands(
+                "pon música y muestrame mis favorittos"
+            ),
+            (
+                MusicCommand("play_personalized"),
+                MusicCommand("favorite_list"),
+            ),
+        )
+        self.assertEqual(
+            chat_ollama.call_args.kwargs["messages"][1]["content"],
+            "muestrame mis favorittos",
+        )
+
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={"message": {"content": '{"commands":["/play rock"]}'}},
+    )
+    def test_music_query_with_conjunction_is_not_split_into_commands(
+        self,
+        chat_ollama: Mock,
+    ) -> None:
+        self.assertIsNone(
+            interpret_compound_music_commands("reproduce rock y pop")
+        )
+        chat_ollama.assert_not_called()
+
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={"message": {"content": '{"command":"/not-a-command"}'}},
+    )
+    def test_compound_rejects_unknown_clause_before_dispatch(
+        self,
+        _chat_ollama: Mock,
+    ) -> None:
+        with self.assertRaisesRegex(ValueError, "No se pudo identificar"):
+            interpret_compound_music_commands(
+                "pon música y muestrame mis favorittos"
+            )
+
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={"message": {"content": '{"command":""}'}},
+    )
+    def test_unrelated_chat_does_not_call_music_translator(
+        self,
+        chat_ollama: Mock,
+    ) -> None:
+        self.assertIsNone(interpret_music_text("Hola, ¿cómo estás?"))
+        chat_ollama.assert_not_called()
+
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={"message": {"content": '{"command":"not a slash command"}'}},
+    )
+    def test_invalid_model_command_falls_back_to_chat(
+        self,
+        _chat_ollama: Mock,
+    ) -> None:
+        self.assertIsNone(
+            interpret_music_text("porfa muestrame mis favorittos")
+        )
+
     def test_taste_adjustments_are_parsed_without_consuming_chat(self) -> None:
         examples = {
             "Thania, quita esta canción.": MusicTasteAdjustment(
@@ -90,20 +298,23 @@ class MusicCommandTests(unittest.TestCase):
                 )
 
     def test_combined_genre_and_artist_dislike_is_blocked(self) -> None:
-        command = interpret_music_text(
-            "anota esto, no me gusta la música trap y menos Bad Bunny"
-        )
-        self.assertEqual(command.action, "taste_adjust")
-        self.assertIsNotNone(command.taste)
-        assert command.taste is not None
-        self.assertEqual(command.taste.action, "block_many")
-        self.assertEqual(
-            command.taste.targets,
-            [
-                {"entity_type": "genre", "value": "trap"},
-                {"entity_type": "artist", "value": "Bad Bunny"},
-            ],
-        )
+        for phrase in (
+            "anota esto, no me gusta la música trap y menos Bad Bunny",
+            "anota esto, no me gusta la música de trap y menos Bad Bunny",
+        ):
+            with self.subTest(phrase=phrase):
+                command = interpret_music_text(phrase)
+                self.assertEqual(command.action, "taste_adjust")
+                self.assertIsNotNone(command.taste)
+                assert command.taste is not None
+                self.assertEqual(command.taste.action, "block_many")
+                self.assertEqual(
+                    command.taste.targets,
+                    [
+                        {"entity_type": "genre", "value": "trap"},
+                        {"entity_type": "artist", "value": "Bad Bunny"},
+                    ],
+                )
         self.assertEqual(
             interpret_music_text("quita el volumen"),
             MusicCommand("volume", "0"),
@@ -112,6 +323,69 @@ class MusicCommandTests(unittest.TestCase):
             interpret_music_text("limpia la lista"),
             MusicCommand("queue_clear"),
         )
+
+    def test_mexican_corridos_dislikes_create_permanent_genre_blocks(self) -> None:
+        for phrase in (
+            "y los corridos de México tampoco me gustan",
+            "no me gustan los corridos de México",
+            "tampoco me gustan los corridos de México",
+        ):
+            with self.subTest(phrase=phrase):
+                command = interpret_music_text(phrase)
+
+                self.assertEqual(command.action, "taste_adjust")
+                self.assertIsNotNone(command.taste)
+                assert command.taste is not None
+                self.assertEqual(command.taste.action, "block")
+                self.assertEqual(command.taste.entity_type, "genre")
+                self.assertEqual(command.taste.value, "corridos de México")
+                self.assertEqual(command.taste.scope, "permanent")
+                self.assertEqual(command.taste.intensity, "strong")
+
+    def test_recommendation_opt_out_and_named_music_blocks_are_recognized(self) -> None:
+        self.assertEqual(
+            interpret_music_text("no me recomiendes música"),
+            MusicCommand("recommendations_toggle", mode="off"),
+        )
+        self.assertEqual(
+            interpret_music_text("no me recomiendes más música"),
+            MusicCommand("recommendations_toggle", mode="off"),
+        )
+        self.assertEqual(
+            interpret_music_text("vuelve a recomendar música"),
+            MusicCommand("recommendations_toggle", mode="on"),
+        )
+        for phrase, entity_type, value in (
+            ("no me recomiendes a Bad Bunny", "artist", "Bad Bunny"),
+            (
+                "no me recomiendes el artista Carlos Vives",
+                "artist",
+                "Carlos Vives",
+            ),
+            (
+                "no me recomiendes música de Carlos Vives",
+                "artist",
+                "Carlos Vives",
+            ),
+            ("bloquea canciones de maluma", "artist", "maluma"),
+            ("no pongas más a Maluma", "artist", "Maluma"),
+            ("tampoco me recomiendes regueton", "genre", "regueton"),
+            ("ni me recomiendes reguetón", "genre", "reguetón"),
+            ("no me sugieras regueton", "genre", "regueton"),
+            ("no quiero recomendaciones de regueton", "genre", "regueton"),
+            ("deja de recomendarme regueton", "genre", "regueton"),
+            ("no pongas regueton", "genre", "regueton"),
+            ("no me recomiendes música pop", "genre", "pop"),
+            ("no me recomiendes música de trap", "genre", "trap"),
+            ("no me recomiendes el género salsa", "genre", "salsa"),
+            ("no me recomiendes la canción Yellow", "song", "Yellow"),
+        ):
+            with self.subTest(phrase=phrase):
+                command = interpret_music_text(phrase)
+                self.assertEqual(command.action, "taste_adjust")
+                self.assertEqual(command.taste.action, "block")
+                self.assertEqual(command.taste.entity_type, entity_type)
+                self.assertEqual(command.taste.value, value)
 
     def test_slash_commands_cover_artist_shuffle_and_playlist_management(self) -> None:
         self.assertEqual(
@@ -125,6 +399,24 @@ class MusicCommandTests(unittest.TestCase):
         self.assertEqual(
             parse_music_command("/repeat playlist"),
             MusicCommand("repeat", "playlist"),
+        )
+        self.assertEqual(
+            parse_music_command("/playlist show Favoritos"),
+            MusicCommand("playlist_show", name="Favoritos"),
+        )
+        self.assertEqual(
+            parse_music_command("/playlist delete Música Favorita"),
+            MusicCommand("playlist_delete", name="Música Favorita"),
+        )
+        self.assertEqual(
+            parse_music_command(
+                "/playlist rename Música -- Música Favorita"
+            ),
+            MusicCommand(
+                "playlist_rename",
+                "Música Favorita",
+                name="Música",
+            ),
         )
         self.assertEqual(
             parse_music_command(
@@ -175,6 +467,36 @@ class MusicCommandTests(unittest.TestCase):
             parse_music_command("/music profile list --richar"),
             MusicCommand("profile_favorites", name="richar"),
         )
+
+    def test_natural_language_playlist_listing_and_playback_are_recognized(self) -> None:
+        for phrase in (
+            "muéstrame las playlists",
+            "muestrame las playlist",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(
+                    interpret_music_text(phrase),
+                    MusicCommand("playlist_list"),
+                )
+
+        for phrase in (
+            "reproduce la playlist Música",
+            "reproduce playlist Música",
+            "pon mi playlist Música en modo aleatorio",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(
+                    interpret_music_text(phrase),
+                    MusicCommand(
+                        "playlist_play",
+                        name="Música",
+                        mode=(
+                            "shuffle"
+                            if "aleatorio" in phrase
+                            else ""
+                        ),
+                    ),
+                )
         self.assertEqual(
             parse_music_command("/music profile favorites Richar"),
             MusicCommand("profile_favorites", name="Richar"),
@@ -212,6 +534,14 @@ class MusicCommandTests(unittest.TestCase):
             MusicCommand("recommendations_list"),
         )
         self.assertEqual(
+            parse_music_command("/music recommendations off"),
+            MusicCommand("recommendations_toggle", mode="off"),
+        )
+        self.assertEqual(
+            parse_music_command("/music recommend on"),
+            MusicCommand("recommendations_toggle", mode="on"),
+        )
+        self.assertEqual(
             parse_music_command("/music session start synth pop"),
             MusicCommand("session_start", "synth pop"),
         )
@@ -232,6 +562,8 @@ class MusicCommandTests(unittest.TestCase):
         examples = {
             "pausa la música": MusicCommand("pause"),
             "continúa la música": MusicCommand("resume"),
+            "sigue reproduciendo música": MusicCommand("resume"),
+            "sigue reproduciendo la música": MusicCommand("resume"),
             "canción anterior": MusicCommand("previous"),
             "otra canción": MusicCommand("skip"),
             "repite la playlist": MusicCommand("repeat", "playlist"),
@@ -243,6 +575,16 @@ class MusicCommandTests(unittest.TestCase):
                 "back to friend",
             ),
             "me gusta esta canción": MusicCommand("favorite_toggle"),
+            "me gusta la canción": MusicCommand("favorite_toggle"),
+            "me gusta la canción que está sonando": MusicCommand(
+                "favorite_toggle"
+            ),
+            "me gusta la cancion que esta sonando": MusicCommand(
+                "favorite_toggle"
+            ),
+            "me gustaba la canción": MusicCommand("favorite_toggle"),
+            "me gustó la canción": MusicCommand("favorite_toggle"),
+            "me encantó la canción": MusicCommand("favorite_toggle"),
             "muestra mis favoritas": MusicCommand("favorite_list"),
             "cuáles son las canciones guardadas en el perfil de Richar":
                 MusicCommand("profile_favorites", name="Richar"),
@@ -349,8 +691,28 @@ class MusicCommandTests(unittest.TestCase):
             ),
         )
         self.assertEqual(
+            interpret_music_text("Agrega música a la playlist"),
+            MusicCommand("playlist_add"),
+        )
+        self.assertEqual(
             interpret_music_text("Muestra mis playlists"),
             MusicCommand("playlist_list"),
+        )
+        for phrase in (
+            "Muéstrame la playlist de canciones",
+            "Muestra la lista de canciones en la playlist",
+            "Muestra las canciones de la playlist",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(
+                    interpret_music_text(phrase),
+                    MusicCommand("playlist_show"),
+                )
+        self.assertEqual(
+            interpret_music_text(
+                "Muestra las canciones de la playlist Favoritos"
+            ),
+            MusicCommand("playlist_show", name="Favoritos"),
         )
         self.assertEqual(
             interpret_music_text(
@@ -474,6 +836,8 @@ class MusicCommandTests(unittest.TestCase):
             "Thania, pon lo que sea.",
             "Thania, pon música aleatoria.",
             "Thania, pon algo que me guste.",
+            "Thania, pon música según mis gustos.",
+            "Thania, reproduce muisca.",
         )
         for phrase in personalized:
             with self.subTest(phrase=phrase):
@@ -508,12 +872,48 @@ class MusicCommandTests(unittest.TestCase):
                     MusicCommand("play", "Too Sweet"),
                 )
 
+    def test_colloquial_place_song_requests_extract_only_the_song_title(self) -> None:
+        for phrase in (
+            "colócame la canción Too Sweet",
+            "colocame la cancion Too Sweet",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(
+                    interpret_music_text(phrase),
+                    MusicCommand("play", "Too Sweet"),
+                )
+
     def test_queue_requests_are_recognized_without_consuming_chat_text(self) -> None:
         examples = {
             "muéstrame la cola": MusicCommand("queue_list"),
+            "abre la cola de canciones": MusicCommand("queue_list"),
+            "abre cola de canciones": MusicCommand("queue_list"),
+            "abre el listado de canciones": MusicCommand("queue_list"),
+            "abre el listado de las canciones": MusicCommand("queue_list"),
+            "abre las canciones que están sonando": MusicCommand("queue_list"),
+            "abre las canciones que se están reproduciendo": MusicCommand(
+                "queue_list"
+            ),
+            "muéstrame las canciones que están sonando": MusicCommand(
+                "queue_list"
+            ),
+            "abre las canciones en reproducción": MusicCommand("queue_list"),
+            "abre la playlist": MusicCommand("queue_list"),
             "coloca en cola la canción 'Too Sweet'": MusicCommand(
                 "queue",
                 "Too Sweet",
+            ),
+            "colocame en cola venezia de los hombres g": MusicCommand(
+                "queue",
+                "venezia de los hombres g",
+            ),
+            "colócame en cola venezia de los hombres g": MusicCommand(
+                "queue",
+                "venezia de los hombres g",
+            ),
+            "añade en cola a Coqueta de Bochi de Rock": MusicCommand(
+                "queue",
+                "Coqueta de Bochi de Rock",
             ),
             "pon Too Sweet en la cola": MusicCommand(
                 "queue",
@@ -546,6 +946,14 @@ class MusicCommandTests(unittest.TestCase):
         self.assertEqual(
             parse_music_command("/queue move 2 1"),
             MusicCommand("queue_move", "2 1"),
+        )
+        self.assertEqual(
+            parse_music_command("/volume 65"),
+            MusicCommand("volume", "65"),
+        )
+        self.assertEqual(
+            parse_music_command("/volume down"),
+            MusicCommand("volume_down"),
         )
         self.assertEqual(
             parse_music_command("/queue remove 3"),

@@ -1,7 +1,9 @@
 """Pruebas de importación y construcción diferida de servicios."""
 
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -16,7 +18,6 @@ assert "requests" not in sys.modules
 
 from application.chat_router import ChatRouter
 from application.module_factories import register_lazy_modules
-from core.contracts import ModuleRequest
 from core.core import Core
 from modules.model_settings import ModelPreferences
 
@@ -25,7 +26,6 @@ for module in (
     "modules.memory_module.adapter",
     "modules.music_module.adapter",
     "modules.music_module.music_controller",
-    "modules.job_module.adapter",
 ):
     assert module not in sys.modules, module
 
@@ -44,7 +44,6 @@ for module in (
     "modules.memory_module.adapter",
     "modules.music_module.adapter",
     "modules.music_module.music_controller",
-    "modules.job_module.adapter",
 ):
     assert module not in sys.modules, module
 
@@ -67,24 +66,22 @@ assert type(music_module._controller._playback).__module__ == "modules.music_mod
 assert "modules.music_module.music_controller" in sys.modules
 assert "modules.IA_module.adapter" not in sys.modules
 assert "modules.memory_module.adapter" not in sys.modules
-assert "modules.job_module.adapter" not in sys.modules
 assert "yt_dlp" not in sys.modules
 assert "vlc" not in sys.modules
-try:
-    core.dispatch("empleos", ModuleRequest("search", {"query": "Python"}))
-except KeyError:
-    pass
-else:
-    raise AssertionError("El módulo de empleo no debe estar registrado")
 core.stop()
 """
-        result = subprocess.run(
-            [sys.executable, "-c", script],
-            cwd=Path(__file__).resolve().parents[1],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory() as home_directory:
+            environment = os.environ.copy()
+            environment["HOME"] = home_directory
+            environment["USERPROFILE"] = home_directory
+            result = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=Path(__file__).resolve().parents[1],
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
 
         self.assertEqual(result.returncode, 0, result.stderr)
 

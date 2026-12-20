@@ -8,7 +8,7 @@ las fábricas diferidas de módulos.
 
 1. Crea `Core(idle_timeout=120)` y registra fábricas para `memoria`, `ia` y
    `musica`; registrar las fábricas no importa ni construye los adaptadores
-   funcionales. Empleo no se registra mientras esté desactivado.
+   funcionales.
 2. Llama a `core.start()` y crea la ventana Tk con una bienvenida fija.
 3. En segundo plano, `application.bootstrap` inicia el servidor Ollama y lo
    mantiene durante la sesión. El adaptador IA sigue siendo diferido y reutiliza
@@ -46,9 +46,7 @@ está en curso.
 El callback de nueva conversación despacha `ModuleRequest("new_chat")` a
 `ia`, valida el texto devuelto y lo retorna a la interfaz.
 
-El botón `■ Stop` despacha `ModuleRequest("stop")` a IA. La integración laboral
-está desactivada: sus mensajes se procesan como texto normal y no se despachan
-búsquedas, comandos de perfil ni eventos `jobs.*`.
+El botón `■ Stop` despacha `ModuleRequest("stop")` a IA.
 
 Los comandos `/memoria recordar`, `/memoria buscar`, `/memoria listar`,
 `/memoria borrar` y `/memoria reindexar` se procesan con `MemoryModule`. El

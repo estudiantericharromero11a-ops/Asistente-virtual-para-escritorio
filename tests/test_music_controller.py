@@ -1,7 +1,8 @@
 """Pruebas del controlador Core de música."""
 
-import unittest
+import threading
 import time
+import unittest
 from collections.abc import Callable, Iterator
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
@@ -17,7 +18,10 @@ from modules.music_module.desktop_player import (
     resolve_tracks,
 )
 from modules.music_module.library import MusicLibrary, music_track_key
-from modules.music_module.music_controller import ThaniaMusicController
+from modules.music_module.music_controller import (
+    ThaniaMusicController,
+    _rank_single_track_candidates,
+)
 from modules.music_module.music_settings import MusicBehaviorSettings
 
 
@@ -34,6 +38,174 @@ class MusicControllerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.controller.stop()
 
+    def test_saved_audio_analysis_schedules_queue_reranking(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        track_key = "youtube:analyzed"
+        library.record_playback_event(
+            event="started",
+            track_key=track_key,
+            title="Analizada",
+            artist="Artista",
+            duration=180,
+        )
+        library.record_playback_event(
+            event="completed",
+            track_key=track_key,
+            title="Analizada",
+            artist="Artista",
+            duration=180,
+            played_seconds=180,
+        )
+        self.controller._music_library = library
+        jobs = Mock()
+        jobs.get.side_effect = [
+            (
+                library.active_profile().id,
+                track_key,
+                "Analizada",
+                "https://youtube.com/watch?v=analyzed",
+            ),
+            None,
+        ]
+        try:
+            with patch(
+                "modules.music_module.music_controller.analyze_track_audio",
+                return_value=(120.0, 0.5),
+            ), patch.object(
+                self.controller,
+                "_schedule_queue_rerank",
+            ) as schedule_rerank:
+                self.controller._audio_analysis_worker(jobs)
+
+            self.assertIn(track_key, library.list_audio_features())
+            schedule_rerank.assert_called_once_with()
+        finally:
+            self.controller._music_library = None
+            library.close()
+
+    def test_audio_features_affect_recommendations_list_response(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        profile_id = library.active_profile().id
+        library.set_preference("artist", "Artista A")
+        library.set_preference("artist", "Artista B")
+        entries = (
+            ("Referencia", "Referencia", "pop", "reference", 120, 0.5),
+            ("Similar", "Artista A", "pop", "similar", 124, 0.52),
+            ("Distinta", "Artista B", "rock", "different", 220, 0.95),
+        )
+        for title, artist, genre, source_id, tempo, energy in entries:
+            track_key = f"youtube:{source_id}"
+            library.record_playback_event(
+                event="started",
+                track_key=track_key,
+                title=title,
+                artist=artist,
+                genre=genre,
+                duration=180,
+            )
+            library.record_playback_event(
+                event="completed",
+                track_key=track_key,
+                title=title,
+                artist=artist,
+                genre=genre,
+                duration=180,
+                played_seconds=180,
+            )
+            library.record_audio_features(
+                profile_id=profile_id,
+                track_key=track_key,
+                tempo_bpm=tempo,
+                energy=energy,
+            )
+        self.controller._music_library = library
+        try:
+            response = self.controller.handle(
+                ModuleRequest("recommendations_list"),
+                emit=None,
+            )
+
+            text = response.payload["text"]
+            recommendation_lines = [
+                line for line in text.splitlines() if line[:1].isdigit()
+            ]
+            similar_position = next(
+                index
+                for index, line in enumerate(recommendation_lines)
+                if "Más de Artista A" in line
+            )
+            different_position = next(
+                index
+                for index, line in enumerate(recommendation_lines)
+                if "Más de Artista B" in line
+            )
+            self.assertIn("audio similarity", text)
+            self.assertLess(similar_position, different_position)
+        finally:
+            self.controller._music_library = None
+            library.close()
+
+    def test_single_track_search_rejects_weak_and_unrequested_versions(self) -> None:
+        exact = Track(
+            "Bohemian Rhapsody",
+            350,
+            "https://stream.test/exact",
+            artist="Queen",
+            source_id="exact",
+        )
+        live_cover = Track(
+            "Bohemian Rhapsody Live Cover",
+            350,
+            "https://stream.test/cover",
+            artist="Queen",
+            source_id="cover",
+        )
+        selected = _rank_single_track_candidates(
+            "Bohemian Rhapsody by Queen",
+            [live_cover, exact],
+        )
+        self.assertEqual(selected, [exact])
+        too_sweet = Track(
+            "Too Sweet",
+            180,
+            "https://stream.test/too-sweet",
+            artist="Hozier",
+            source_id="too-sweet",
+        )
+        self.assertEqual(
+            _rank_single_track_candidates("to sweet", [too_sweet]),
+            [too_sweet],
+        )
+        ophelia = Track(
+            "The Fate of Ophelia",
+            300,
+            "https://stream.test/ophelia",
+            artist="Taylor Swift",
+            source_id="ophelia",
+        )
+        self.assertEqual(
+            _rank_single_track_candidates(
+                "ofelia de taylor sweet",
+                [ophelia],
+            ),
+            [ophelia],
+        )
+        with self.assertRaisesRegex(LookupError, "no coinciden"):
+            _rank_single_track_candidates(
+                "Bohemian Rhapsody by Queen",
+                [
+                    Track(
+                        "Unrelated Song",
+                        180,
+                        "https://stream.test/unrelated",
+                        artist="Other Artist",
+                        source_id="unrelated",
+                    )
+                ],
+            )
+
     def test_enqueue_schedules_search_and_reports_request(self) -> None:
         with patch.object(self.controller, "_search_jobs") as jobs:
             response = self.controller.handle(
@@ -47,6 +219,184 @@ class MusicControllerTests(unittest.TestCase):
         self.assertIn("Staring Tipling Rock", response.payload["text"])
         jobs.put.assert_called_once()
         self.assertEqual(self.controller.queue_snapshot(), ["Staring Tipling Rock"])
+
+    def test_stream_error_schedules_one_exact_source_refresh_ahead_of_queue(self) -> None:
+        track = Track(
+            "Canción",
+            180,
+            "https://stream.test/expired",
+            artist="Artista",
+            source_id="track-id",
+            source_url="https://youtube.com/watch?v=track-id",
+            playback_origin="playlist",
+        )
+
+        self.assertTrue(self.controller._schedule_stream_refresh(track))
+        job = self.controller._search_jobs.get_nowait()
+
+        self.assertEqual(job[2], track.source_url)
+        self.assertEqual(
+            job[4:11],
+            (1, True, False, False, False, False, "playlist"),
+        )
+        self.assertFalse(self.controller._schedule_stream_refresh(track))
+        self.assertTrue(self.controller._search_jobs.empty())
+
+    def test_enqueue_marks_youtube_playlist_links_as_playlist_origin(self) -> None:
+        self.controller.enqueue(
+            "https://www.youtube.com/playlist?list=PLexample",
+            announce=False,
+        )
+
+        job = self.controller._search_jobs.get_nowait()
+        self.assertEqual(job[-1], "playlist")
+
+    def test_automatic_enqueue_skips_a_blocked_artist_query(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        library.add_music_block(
+            entity_type="artist",
+            value="Quarks",
+            scope="permanent",
+            duration_hours=None,
+            phrase="no me recomiendes Quarks",
+            intensity="strong",
+        )
+        self.controller._music_library = library
+        try:
+            self.controller.enqueue(
+                "Quarks",
+                avoid_negative=True,
+                announce=False,
+                playback_origin="autoplay",
+            )
+
+            self.assertTrue(self.controller._search_jobs.empty())
+            self.assertEqual(self.controller.queue_snapshot(), [])
+        finally:
+            library.close()
+            self.controller._music_library = None
+
+    def test_automatic_enqueue_skips_legacy_genre_block_with_preposition(
+        self,
+    ) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        library.add_music_block(
+            entity_type="genre",
+            value="de trap",
+            scope="permanent",
+            duration_hours=None,
+            phrase="no me gusta la música de trap",
+            intensity="strong",
+        )
+        self.controller._music_library = library
+        try:
+            self.controller.enqueue(
+                "nuevos artistas de trap",
+                avoid_negative=True,
+                announce=False,
+                playback_origin="autoplay",
+            )
+
+            self.assertTrue(self.controller._search_jobs.empty())
+            self.assertEqual(self.controller.queue_snapshot(), [])
+        finally:
+            library.close()
+            self.controller._music_library = None
+
+    def test_single_track_replaces_current_without_autoplay_refill(self) -> None:
+        track = Track(
+            "Solicitada",
+            180,
+            "https://stream.test/requested",
+            source_id="requested-id",
+        )
+        self.controller.handle(
+            ModuleRequest(
+                "enqueue",
+                {"source": "Solicitada", "single_track": True},
+            ),
+            emit=None,
+        )
+        job = self.controller._search_jobs.get_nowait()
+
+        def tracks():
+            yield track
+
+        with patch(
+            "modules.music_module.music_controller.iter_tracks",
+            return_value=tracks(),
+        ), patch.object(
+            self.controller._playback,
+            "replace_current_track",
+        ) as replace_current:
+            self.controller._search_jobs.put(job)
+            self.controller._search_jobs.put(None)
+            self.controller._search_worker()
+
+        replace_current.assert_called_once_with(track)
+        with (
+            patch.object(self.controller, "_recommendation_sources") as sources,
+            patch.object(self.controller, "_schedule_queue_refill") as schedule,
+        ):
+            self.controller._refill_queue_if_needed()
+            self.controller._record_track_event(track, "completed", 180)
+
+        sources.assert_not_called()
+        schedule.assert_not_called()
+        self.assertNotIn(
+            music_track_key(track.source_id, track.title, track.artist),
+            self.controller._single_track_keys,
+        )
+
+    def test_single_track_search_handles_list_results_without_close_error(
+        self,
+    ) -> None:
+        track = Track(
+            "Too Sweet",
+            180,
+            "https://stream.test/too-sweet",
+            artist="Hozier",
+            source_id="too-sweet",
+        )
+        self.controller.handle(
+            ModuleRequest(
+                "enqueue",
+                {
+                    "source": "Hozier Too Sweet",
+                    "single_track": True,
+                },
+            ),
+            emit=None,
+        )
+        job = self.controller._search_jobs.get_nowait()
+
+        with (
+            patch(
+                "modules.music_module.music_controller.iter_tracks",
+                return_value=[track],
+            ),
+            patch.object(
+                self.controller._playback,
+                "replace_current_track",
+            ) as replace_current,
+        ):
+            self.controller._search_jobs.put(job)
+            self.controller._search_jobs.put(None)
+            self.controller._search_worker()
+
+        replace_current.assert_called_once_with(track)
+
+    def test_single_track_request_does_not_discard_pending_searches(self) -> None:
+        self.controller._pending_sources.append((99, "Playlist pendiente"))
+
+        self.controller.enqueue("Canción solicitada", single_track=True)
+
+        self.assertIn(
+            (99, "Playlist pendiente"),
+            self.controller._pending_sources,
+        )
 
     def test_interrupt_request_reaches_the_player_without_queueing_track(self) -> None:
         track = Track(
@@ -220,6 +570,212 @@ class MusicControllerTests(unittest.TestCase):
             self.controller._search_worker()
 
         self.controller._playback.add_tracks.assert_called_once_with([song])
+
+    def test_automatic_search_skips_recent_song_from_another_source(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        self.controller._music_library = library
+        previous_key = music_track_key(
+            "previous-source",
+            "Played Song",
+            "Singer",
+        )
+        library.record_playback_event(
+            event="started",
+            track_key=previous_key,
+            title="Played Song",
+            artist="Singer",
+        )
+        library.record_playback_event(
+            event="completed",
+            track_key=previous_key,
+            title="Played Song",
+            artist="Singer",
+            played_seconds=180,
+        )
+        self.controller.enqueue(
+            "canciones populares",
+            use_preferences=False,
+            avoid_negative=True,
+            announce=False,
+            playback_origin="autoplay",
+        )
+        job = self.controller._search_jobs.get_nowait()
+        repeated = Track(
+            "Played Song",
+            180,
+            "https://stream.test/alternate",
+            artist="Singer",
+            source_id="alternate-source",
+        )
+        distinct = Track(
+            "Another Song",
+            180,
+            "https://stream.test/distinct",
+            artist="Other Singer",
+            source_id="distinct-source",
+        )
+
+        try:
+            with patch(
+                "modules.music_module.music_controller.iter_tracks",
+                return_value=iter([repeated, distinct]),
+            ):
+                self.controller._search_jobs.put(job)
+                self.controller._search_jobs.put(None)
+                self.controller._search_worker()
+
+            self.controller._playback.add_tracks.assert_called_once_with(
+                [distinct]
+            )
+        finally:
+            library.close()
+            self.controller._music_library = None
+
+    def test_search_worker_skips_duplicate_track_versions_across_queries(self) -> None:
+        first = Track(
+            "Devuélveme a mi chica",
+            180,
+            "https://stream.test/original",
+            artist="Hombres G",
+            source_id="original",
+        )
+        duplicate_version = Track(
+            "Devuélveme a mi chica (Tocata) 1985",
+            180,
+            "https://stream.test/live-version",
+            artist="Hombres G",
+            source_id="live-version",
+        )
+        self.controller.enqueue(
+            "consulta uno",
+            use_preferences=False,
+            announce=False,
+        )
+        self.controller.enqueue(
+            "consulta dos",
+            use_preferences=False,
+            announce=False,
+        )
+        first_job = self.controller._search_jobs.get_nowait()
+        second_job = self.controller._search_jobs.get_nowait()
+
+        with patch(
+            "modules.music_module.music_controller.iter_tracks",
+            side_effect=lambda query, result_limit=1: iter(
+                [first if query == "consulta uno" else duplicate_version]
+            ),
+        ):
+            self.controller._search_jobs.put(first_job)
+            self.controller._search_jobs.put(second_job)
+            self.controller._search_jobs.put(None)
+            self.controller._search_worker()
+
+        self.controller._playback.add_tracks.assert_called_once_with([first])
+
+    def test_automatic_mix_skips_same_artist_with_metadata_variants(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        self.controller._music_library = library
+        first = Track(
+            "First Song",
+            180,
+            "https://stream.test/first",
+            artist="Artista Á - Topic",
+            source_id="first",
+        )
+        second = Track(
+            "Second Song",
+            180,
+            "https://stream.test/second",
+            artist="artista a",
+            source_id="second",
+        )
+        try:
+            self.controller.enqueue(
+                "consulta uno",
+                use_preferences=False,
+                avoid_negative=True,
+                announce=False,
+                playback_origin="autoplay",
+            )
+            self.controller.enqueue(
+                "consulta dos",
+                use_preferences=False,
+                avoid_negative=True,
+                announce=False,
+                playback_origin="autoplay",
+            )
+            first_job = self.controller._search_jobs.get_nowait()
+            second_job = self.controller._search_jobs.get_nowait()
+
+            with patch(
+                "modules.music_module.music_controller.iter_tracks",
+                side_effect=lambda query, result_limit=1: iter(
+                    [first if query == "consulta uno" else second]
+                ),
+            ):
+                self.controller._search_jobs.put(first_job)
+                self.controller._search_jobs.put(second_job)
+                self.controller._search_jobs.put(None)
+                self.controller._search_worker()
+
+            self.controller._playback.add_tracks.assert_called_once_with(
+                [first]
+            )
+        finally:
+            library.close()
+            self.controller._music_library = None
+
+    def test_automatic_search_skips_a_blocked_artist_result(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        library.add_music_block(
+            entity_type="artist",
+            value="Bad Bunny",
+            scope="permanent",
+            duration_hours=None,
+            phrase="no me recomiendes Bad Bunny",
+            intensity="strong",
+        )
+        self.controller._music_library = library
+        self.controller.enqueue(
+            "canciones populares",
+            use_preferences=False,
+            avoid_negative=True,
+            announce=False,
+        )
+        job = self.controller._search_jobs.get_nowait()
+        blocked = Track(
+            "Becky G, Bad Bunny - Mayores (Official Video)",
+            180,
+            "https://stream.test/blocked",
+            artist="Becky G",
+        )
+        allowed = Track(
+            "Canción permitida",
+            180,
+            "https://stream.test/allowed",
+            artist="Otro artista",
+        )
+
+        def candidates():
+            yield blocked
+            yield allowed
+
+        try:
+            with patch(
+                "modules.music_module.music_controller.iter_tracks",
+                side_effect=lambda _query, result_limit=1: candidates(),
+            ):
+                self.controller._search_jobs.put(job)
+                self.controller._search_jobs.put(None)
+                self.controller._search_worker()
+
+            self.controller._playback.add_tracks.assert_called_once_with([allowed])
+        finally:
+            library.close()
+            self.controller._music_library = None
 
     def test_taste_search_skips_mix_and_uses_next_song_candidate(self) -> None:
         mix = Track(
@@ -666,35 +1222,111 @@ class MusicControllerTests(unittest.TestCase):
                     "source_url": "https://music.test/next",
                 }
             ],
-            "history_tracks": [],
+            "history_tracks": [
+                {
+                    "title": "Canción anterior",
+                    "artist": "Artista anterior",
+                    "source_url": "https://music.test/previous",
+                }
+            ],
             "repeat_mode": "playlist",
             "shuffle": True,
             "volume": 45,
         }
         library.save_playback_session(snapshot)
         self.controller._saved_playback_session = snapshot
-        resolved = [
-            Track("Canción actual", 200, "stream:current"),
-            Track("Siguiente", 180, "stream:next"),
-        ]
-
-        with (
-            patch(
-                "modules.music_module.music_controller.iter_tracks",
-                side_effect=lambda _query, result_limit=1: iter(
-                    [resolved.pop(0)]
-                ),
+        resolved = {
+            "https://music.test/current": Track(
+                "Canción actual",
+                200,
+                "stream:current",
             ),
-            patch.object(self.controller._playback, "restore_session") as restore,
-        ):
-            self.controller.resume()
+            "https://music.test/previous": Track(
+                "Canción anterior",
+                180,
+                "stream:previous",
+            ),
+        }
 
-        restore.assert_called_once()
-        args = restore.call_args.args
-        self.assertEqual(args[0].title, "Canción actual")
-        self.assertEqual([track.title for track in args[1]], ["Siguiente"])
-        self.assertEqual(args[3:], (37.5, "playlist", True, 45))
-        self.assertIsNone(library.load_playback_session())
+        def resolve_saved_track(
+            query: str,
+            result_limit: int = 1,
+        ) -> Iterator[Track]:
+            return iter([resolved[query]])
+
+        try:
+            with (
+                patch(
+                    "modules.music_module.music_controller.iter_tracks",
+                    side_effect=resolve_saved_track,
+                ),
+                patch.object(
+                    self.controller._playback,
+                    "restore_session",
+                ) as restore,
+                patch.object(
+                    self.controller._playback,
+                    "restore_history",
+                ) as restore_history,
+            ):
+                self.controller.resume()
+                restore_thread = self.controller._saved_session_restore_thread
+                self.assertIsNotNone(restore_thread)
+                restore_thread.join(timeout=2)
+
+            restore.assert_called_once()
+            args = restore.call_args.args
+            self.assertEqual(args[0].title, "Canción actual")
+            self.assertEqual(args[1:3], ([], []))
+            self.assertEqual(args[3:], (37.5, "playlist", True, 45))
+            restore_history.assert_called_once()
+            self.assertEqual(
+                restore_history.call_args.args[0][0].title,
+                "Canción anterior",
+            )
+            self.assertIsNone(library.load_playback_session())
+            self.assertEqual(
+                self.controller._search_jobs.get_nowait()[2],
+                "https://music.test/next",
+            )
+        finally:
+            self.controller._music_library = None
+            library.close()
+
+    def test_concurrent_resume_restores_saved_session_only_once(self) -> None:
+        saved_session = {"current_track": {}}
+        self.controller._saved_playback_session = saved_session
+        restore_started = threading.Event()
+        finish_restore = threading.Event()
+
+        def block_restore(*_args: object) -> None:
+            restore_started.set()
+            finish_restore.wait(timeout=2)
+
+        with patch.object(
+            self.controller,
+            "_restore_saved_playback_session",
+            side_effect=block_restore,
+        ) as restore:
+            first = threading.Thread(target=self.controller.resume)
+            second = threading.Thread(target=self.controller.resume)
+            first.start()
+            first.join(timeout=1)
+            self.assertTrue(restore_started.wait(timeout=1))
+            second.start()
+            second.join(timeout=1)
+            try:
+                self.assertFalse(first.is_alive())
+                self.assertFalse(second.is_alive())
+                restore.assert_called_once_with(
+                    saved_session,
+                    self.controller._playback,
+                )
+            finally:
+                finish_restore.set()
+                restore_thread = self.controller._saved_session_restore_thread
+                if restore_thread is not None:
+                    restore_thread.join(timeout=1)
 
     def test_queue_clear_requires_confirmation_and_preserves_on_decline(self) -> None:
         response = self.controller.request_queue_clear()
@@ -814,6 +1446,20 @@ class MusicControllerTests(unittest.TestCase):
         play.assert_called_once_with()
         self.controller._playback.send.assert_not_called()
 
+    def test_resume_does_not_restore_over_a_pending_queue(self) -> None:
+        self.controller._saved_playback_session = {"current_track": {}}
+        self.controller._playback.snapshot.return_value = {
+            "queued": ["Pendiente"],
+            "active": False,
+        }
+        with patch.object(
+            self.controller,
+            "_restore_saved_playback_session",
+        ) as restore:
+            self.controller.resume()
+
+        restore.assert_not_called()
+
     def test_personalized_play_refills_queue_when_resuming_a_saved_track(self) -> None:
         self.controller._playback.snapshot.return_value = {
             "queued": [],
@@ -848,6 +1494,24 @@ class MusicControllerTests(unittest.TestCase):
 
         schedule.assert_called_once_with()
 
+    def test_track_event_persists_playback_origin(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        self.controller._music_library = library
+        track = Track(
+            "Canción de playlist",
+            180,
+            "stream:playlist",
+            source_id="playlist-song",
+            playback_origin="playlist",
+        )
+        try:
+            self.controller._record_track_event(track, "started", 0)
+            history = library.list_history()
+            self.assertEqual(history[0].playback_origin, "playlist")
+        finally:
+            library.close()
+
     def test_completed_track_refills_queue_from_profile_history(self) -> None:
         library = MusicLibrary(":memory:")
         library.open()
@@ -868,7 +1532,7 @@ class MusicControllerTests(unittest.TestCase):
             ):
                 self.controller._record_track_event(track, "started", 0)
                 self.controller._record_track_event(track, "completed", 180)
-                refill = timer_factory.call_args.args[1]
+                refill = timer_factory.call_args_list[0].args[1]
                 refill()
 
             queued_jobs = []
@@ -890,6 +1554,116 @@ class MusicControllerTests(unittest.TestCase):
             self.controller.seek(-1)
         with self.assertRaisesRegex(ValueError, "tiempo válido"):
             self.controller.seek(float("nan"))
+
+    def test_queue_reranking_preserves_the_next_track(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        self.controller._music_library = library
+        library.record_playback_event(
+            event="started",
+            track_key="youtube:liked-artist",
+            title="Favorita",
+            artist="Artista preferido",
+            genre="pop",
+            duration=100,
+        )
+        library.record_playback_event(
+            event="completed",
+            track_key="youtube:liked-artist",
+            title="Favorita",
+            artist="Artista preferido",
+            genre="pop",
+            duration=100,
+            played_seconds=95,
+        )
+        queued_tracks = [
+            {
+                "title": "Siguiente estable",
+                "artist": "X",
+                "genre": "jazz",
+                "playback_origin": "autoplay",
+            },
+            {
+                "title": "Otra pista",
+                "artist": "Y",
+                "genre": "rock",
+                "playback_origin": "autoplay",
+            },
+            {
+                "title": "Nueva pista",
+                "artist": "Artista preferido",
+                "genre": "pop",
+                "playback_origin": "autoplay",
+            },
+        ]
+        try:
+            with patch.object(
+                self.controller,
+                "player_state",
+                return_value={"queued_tracks": queued_tracks},
+            ):
+                self.controller._rerank_pending_queue()
+
+            self.controller._playback.move_queue_item.assert_called_once_with(2, 1)
+        finally:
+            library.close()
+
+    def test_queue_reranking_keeps_manual_and_playlist_tracks_in_place(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        self.controller._music_library = library
+        queued_tracks = [
+            {"title": "Siguiente", "playback_origin": "autoplay"},
+            {"title": "Automática baja 1", "playback_origin": "autoplay"},
+            {"title": "Automática alta 1", "playback_origin": "autoplay"},
+            {"title": "Manual", "playback_origin": "manual"},
+            {"title": "Playlist", "playback_origin": "playlist"},
+            {"title": "Automática baja 2", "playback_origin": "autoplay"},
+            {"title": "Automática alta 2", "playback_origin": "autoplay"},
+        ]
+        scores = {
+            "Siguiente": 50,
+            "Automática baja 1": 10,
+            "Automática alta 1": 90,
+            "Manual": 0,
+            "Playlist": 0,
+            "Automática baja 2": 20,
+            "Automática alta 2": 80,
+        }
+        try:
+            def move_queue_item(source: int, target: int) -> None:
+                queued_tracks.insert(target, queued_tracks.pop(source))
+
+            self.controller._playback.move_queue_item.side_effect = (
+                move_queue_item
+            )
+            with (
+                patch.object(
+                    self.controller,
+                    "player_state",
+                    return_value={"queued_tracks": queued_tracks.copy()},
+                ),
+                patch(
+                    "modules.music_module.music_controller.score_track_candidate",
+                    side_effect=lambda *, title, **_kwargs: (scores[title], {}),
+                ),
+            ):
+                self.controller._rerank_pending_queue()
+
+            self.assertEqual(
+                [item["title"] for item in queued_tracks],
+                [
+                    "Siguiente",
+                    "Automática alta 1",
+                    "Automática baja 1",
+                    "Manual",
+                    "Playlist",
+                    "Automática alta 2",
+                    "Automática baja 2",
+                ],
+            )
+        finally:
+            library.close()
 
     def test_previous_and_replay_require_available_tracks(self) -> None:
         playback = self.controller._playback
@@ -961,6 +1735,29 @@ class MusicControllerTests(unittest.TestCase):
             "https://media.example/audio",
         )
 
+    def test_blocked_artist_preference_is_not_added_to_search(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        library.set_preference("artist", "Quarks")
+        library.set_preference("genre", "jazz")
+        library.add_music_block(
+            entity_type="artist",
+            value="Quarks",
+            scope="permanent",
+            duration_hours=None,
+            phrase="no me recomiendes Quarks",
+            intensity="strong",
+        )
+        self.controller._music_library = library
+        try:
+            query = self.controller._with_preferences("música", True)
+
+            self.assertEqual(query, "música jazz")
+            self.assertNotIn("quarks", query.casefold())
+        finally:
+            library.close()
+            self.controller._music_library = None
+
     def test_local_playlist_actions_persist_and_enqueue_saved_searches(self) -> None:
         library = MusicLibrary(":memory:")
         library.open()
@@ -988,6 +1785,15 @@ class MusicControllerTests(unittest.TestCase):
             ModuleRequest("playlist_list"),
             emit=None,
         )
+        contents = self.controller.handle(
+            ModuleRequest("playlist_show"),
+            emit=None,
+        )
+        library.create_playlist("Otra")
+        ambiguous_contents = self.controller.handle(
+            ModuleRequest("playlist_show"),
+            emit=None,
+        )
         playback = self.controller.handle(
             ModuleRequest(
                 "playlist_play",
@@ -997,6 +1803,11 @@ class MusicControllerTests(unittest.TestCase):
         )
 
         self.assertIn("Favoritos (2 canciones)", listing.payload["text"])
+        self.assertIn("1. Coldplay - Yellow", contents.payload["text"])
+        self.assertIn("2. Radiohead - Creep", contents.payload["text"])
+        self.assertTrue(ambiguous_contents.payload["requires_user_input"])
+        self.assertIn("Favoritos", ambiguous_contents.payload["text"])
+        self.assertIn("Otra", ambiguous_contents.payload["text"])
         self.assertIn("2 canciones", playback.payload["text"])
         self.assertEqual(
             self.controller._playback.send.call_args_list,
@@ -1006,6 +1817,83 @@ class MusicControllerTests(unittest.TestCase):
             [self.controller._search_jobs.get_nowait()[4] for _ in range(2)],
             [1, 1],
         )
+
+    def test_playing_exact_saved_playlist_name_queues_its_entries(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        self.controller._music_library = library
+        try:
+            library.create_playlist("Playrich")
+            library.add_entry("Playrich", "Artista - Canción")
+
+            response = self.controller.handle(
+                ModuleRequest(
+                    "enqueue",
+                    {"source": "playrich", "single_track": True},
+                ),
+                emit=None,
+            )
+
+            self.assertIn(
+                "1 canción de la playlist local",
+                response.payload["text"],
+            )
+            self.assertEqual(
+                self.controller._search_jobs.get_nowait()[2],
+                "Artista - Canción",
+            )
+            self.assertTrue(self.controller._search_jobs.empty())
+        finally:
+            library.close()
+            self.controller._music_library = None
+
+    def test_playlist_delete_removes_the_local_playlist_and_tracks(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        self.controller._music_library = library
+        try:
+            library.create_playlist("Música")
+            library.add_entry("Música", "Canción A")
+            library.add_entry("Música", "Canción B")
+
+            response = self.controller.handle(
+                ModuleRequest("playlist_delete", {"name": "Música"}),
+                emit=None,
+            )
+
+            self.assertEqual(
+                response.payload["text"],
+                "Eliminé la playlist local «Música» y sus 2 canciones guardadas.",
+            )
+            self.assertEqual(library.list_playlists(), [])
+        finally:
+            library.close()
+            self.controller._music_library = None
+
+    def test_playlist_rename_preserves_saved_tracks(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        self.controller._music_library = library
+        try:
+            library.create_playlist("Música")
+            library.add_entry("Música", "Canción A")
+
+            response = self.controller.handle(
+                ModuleRequest(
+                    "playlist_rename",
+                    {"name": "Música", "new_name": "Favoritas"},
+                ),
+                emit=None,
+            )
+
+            self.assertIn("«Favoritas»", response.payload["text"])
+            self.assertEqual(
+                [entry.title for entry in library.get_entries("Favoritas")],
+                ["Canción A"],
+            )
+        finally:
+            library.close()
+            self.controller._music_library = None
 
     def test_music_settings_state_returns_selectable_library_entries(self) -> None:
         library = MusicLibrary(":memory:")
@@ -1081,23 +1969,28 @@ class MusicControllerTests(unittest.TestCase):
         library.open()
         self.controller._music_library = library
         try:
-            response = self.controller.handle(
-                ModuleRequest(
-                    "taste_adjust",
-                    {
-                        "action": "block",
-                        "entity_type": "song",
-                        "reference": "name",
-                        "value": "A song not played yet",
-                        "scope": "permanent",
-                        "intensity": "strong",
-                        "ask_scope": False,
-                        "phrase": "Ajustes de música",
-                    },
-                ),
-                emit=None,
-            )
+            with patch.object(
+                self.controller,
+                "_refill_queue_if_needed",
+            ) as refill:
+                response = self.controller.handle(
+                    ModuleRequest(
+                        "taste_adjust",
+                        {
+                            "action": "block",
+                            "entity_type": "song",
+                            "reference": "name",
+                            "value": "A song not played yet",
+                            "scope": "permanent",
+                            "intensity": "strong",
+                            "ask_scope": False,
+                            "phrase": "Ajustes de música",
+                        },
+                    ),
+                    emit=None,
+                )
 
+            refill.assert_not_called()
             self.assertIn("A song not played yet", response.payload["text"])
             self.assertEqual(
                 [
@@ -1106,6 +1999,42 @@ class MusicControllerTests(unittest.TestCase):
                     if block.entity_type == "song"
                 ],
                 ["A song not played yet"],
+            )
+        finally:
+            library.close()
+            self.controller._music_library = None
+
+    def test_multiple_music_blocks_do_not_start_automatic_playback(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        self.controller._music_library = library
+        try:
+            with patch.object(
+                self.controller,
+                "_refill_queue_if_needed",
+            ) as refill:
+                self.controller.handle(
+                    ModuleRequest(
+                        "taste_adjust",
+                        {
+                            "action": "block_many",
+                            "targets": [
+                                {"entity_type": "artist", "value": "Maluma"},
+                                {"entity_type": "genre", "value": "reggaeton"},
+                            ],
+                            "phrase": "bloquea Maluma y reggaeton",
+                        },
+                    ),
+                    emit=None,
+                )
+
+            refill.assert_not_called()
+            self.assertEqual(
+                {
+                    (block.entity_type, block.value)
+                    for block in library.list_music_blocks()
+                },
+                {("artist", "Maluma"), ("genre", "reggaeton")},
             )
         finally:
             library.close()
@@ -1173,16 +2102,52 @@ class MusicControllerTests(unittest.TestCase):
                 "https://stream.test/yellow",
                 artist="Coldplay",
                 source_id="yellow",
+                playback_origin="manual",
             )
             with patch.object(self.controller, "_schedule_queue_refill"):
-                self.controller._record_track_event(track, "started", 0)
-                self.controller._record_track_event(track, "completed", 240)
+                with patch.object(
+                    self.controller,
+                    "_queue_track_audio_analysis",
+                ):
+                    self.controller._record_track_event(track, "started", 0)
+                    self.controller._record_track_event(track, "completed", 240)
             history = self.controller.handle(
                 ModuleRequest("history_list"),
                 emit=None,
             )
             self.assertIn("Yellow", history.payload["text"])
             self.assertIn("completada", history.payload["text"])
+            metrics = self.controller.handle(
+                ModuleRequest("listening_metrics"),
+                emit=None,
+            )
+            self.assertIn(
+                "1/1 escuchas completas",
+                metrics.payload["text"],
+                repr(library.list_history()),
+            )
+            self.assertIn("manual: 1 completas", metrics.payload["text"])
+
+            confirmation = self.controller.handle(
+                ModuleRequest("history_clear"),
+                emit=None,
+            )
+            self.assertTrue(confirmation.payload["confirmation_required"])
+            cleared = self.controller.handle(
+                ModuleRequest("history_clear", {"confirmed": True}),
+                emit=None,
+            )
+            self.assertIn("Borré 1 reproducciones", cleared.payload["text"])
+            self.assertEqual(library.list_history(), [])
+            with patch.object(
+                self.controller,
+                "_queue_track_audio_analysis",
+            ):
+                self.controller._record_track_event(track, "started", 0)
+                self.controller.clear_history()
+                self.controller._record_track_event(track, "completed", 240)
+            self.assertEqual(library.list_history(), [])
+            self.assertEqual(len(library.list_favorites()), 1)
 
             self.controller.handle(
                 ModuleRequest("profile_create", {"name": "Ana"}),
@@ -1436,6 +2401,71 @@ class MusicControllerTests(unittest.TestCase):
         finally:
             library.close()
 
+    def test_recommendations_opt_out_is_saved_and_respected_per_profile(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        library.set_preference("artist", "Björk")
+        self.controller._music_library = library
+        try:
+            response = self.controller.handle(
+                ModuleRequest(
+                    "music_recommendations_set",
+                    {"enabled": False},
+                ),
+                emit=None,
+            )
+            self.assertIn("No recomendaré música", response.payload["text"])
+            self.assertFalse(library.recommendations_enabled())
+            self.assertEqual(self.controller._recommendation_sources(), [])
+
+            with (
+                patch.object(
+                    self.controller,
+                    "player_state",
+                    return_value={"queued_tracks": []},
+                ),
+                patch.object(
+                    self.controller,
+                    "_recommendation_sources",
+                    return_value=[],
+                ),
+                patch.object(
+                    self.controller,
+                    "_personalized_mix_sources",
+                    return_value=["/artist Alan Walker"],
+                ) as fallback_sources,
+                patch.object(self.controller, "enqueue") as enqueue,
+            ):
+                self.controller._refill_queue_if_needed()
+
+            fallback_sources.assert_not_called()
+            enqueue.assert_not_called()
+
+            recommendations = self.controller.handle(
+                ModuleRequest("recommendations_list"),
+                emit=None,
+            )
+            self.assertIn("desactivadas", recommendations.payload["text"])
+            self.assertNotIn("/artist Björk", recommendations.payload["text"])
+
+            personalized = self.controller.handle(
+                ModuleRequest("play_personalized"),
+                emit=None,
+            )
+            self.assertIn("desactivadas", personalized.payload["text"])
+            self.assertIsNone(self.controller.start_session())
+            with patch.object(self.controller, "enqueue") as enqueue:
+                self.controller.resume()
+            enqueue.assert_not_called()
+
+            profile = library.create_profile("Ana")
+            library.select_profile(profile.name)
+            library.set_preference("genre", "jazz")
+            self.assertTrue(library.recommendations_enabled())
+            self.assertTrue(self.controller._recommendation_sources())
+        finally:
+            library.close()
+
     def test_personalized_play_uses_the_active_profiles_listening_history(self) -> None:
         library = MusicLibrary(":memory:")
         library.open()
@@ -1470,6 +2500,31 @@ class MusicControllerTests(unittest.TestCase):
             self.assertEqual(len(jobs), 10)
             self.assertTrue(all(job[6] for job in jobs))
         finally:
+            library.close()
+
+    def test_personalized_play_uses_saved_genre_preferences(self) -> None:
+        library = MusicLibrary(":memory:")
+        library.open()
+        library.set_preference("genre", "jazz")
+        self.controller._music_library = library
+        self.controller._behavior_settings = MusicBehaviorSettings(
+            profile_percent=100,
+            discovery_percent=0,
+            surprise_percent=0,
+        )
+        try:
+            response = self.controller.handle(
+                ModuleRequest("play_personalized"),
+                emit=None,
+            )
+            jobs = []
+            while not self.controller._search_jobs.empty():
+                jobs.append(self.controller._search_jobs.get_nowait())
+
+            self.assertIn("mezcla personalizada", response.payload["text"])
+            self.assertIn("jazz", [job[2] for job in jobs])
+        finally:
+            self.controller._music_library = None
             library.close()
 
     def test_personalized_play_without_taste_asks_before_playing(self) -> None:
@@ -1517,13 +2572,13 @@ class MusicControllerTests(unittest.TestCase):
         self.controller._search_jobs.put(None)
 
         def find_fallback_track(
-            _source: str,
+            source: str,
             *,
             result_limit: int = 1,
         ):
             _ = result_limit
             yield Track(
-                "Resultado",
+                f"Resultado {source}",
                 180,
                 "https://stream.test/result",
             )
@@ -1806,10 +2861,11 @@ class MusicControllerTests(unittest.TestCase):
 
     def test_artist_search_asks_yt_dlp_for_the_configured_result_limit(self) -> None:
         sources: list[str] = []
+        received_options: list[dict[str, object]] = []
 
         class FakeDownloader:
-            def __init__(self, _options: dict[str, object]) -> None:
-                pass
+            def __init__(self, options: dict[str, object]) -> None:
+                received_options.append(options)
 
             def __enter__(self) -> "FakeDownloader":
                 return self
@@ -1849,6 +2905,7 @@ class MusicControllerTests(unittest.TestCase):
             tracks = resolve_tracks("Coldplay", result_limit=10)
 
         self.assertEqual(sources, ["ytsearch10:Coldplay"])
+        self.assertTrue(received_options[0]["noplaylist"])
         self.assertEqual([track.title for track in tracks], ["Canción del artista"])
 
     def test_youtube_playlist_resolves_all_reproducible_entries(self) -> None:
@@ -2008,6 +3065,56 @@ class MusicControllerTests(unittest.TestCase):
         self.assertEqual(events, ["read:first", "resolve:first", "closed"])
         self.assertEqual(process_flags, [False, True])
 
+    def test_title_with_colon_is_searched_instead_of_treated_as_url_scheme(
+        self,
+    ) -> None:
+        sources: list[str] = []
+
+        class FakeDownloader:
+            def __init__(self, _options: dict[str, object]) -> None:
+                pass
+
+            def __enter__(self) -> "FakeDownloader":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def extract_info(
+                self,
+                source: str,
+                *,
+                download: bool,
+                process: bool = True,
+            ) -> dict[str, object]:
+                sources.append(source)
+                return {
+                    "entries": [
+                        {
+                            "id": "madness",
+                            "title": "MADNESS: Project Nexus",
+                            "duration": 120,
+                            "url": "https://stream.example/madness",
+                        }
+                    ]
+                }
+
+            def process_ie_result(
+                self,
+                info: dict[str, object],
+                *,
+                download: bool,
+            ) -> dict[str, object]:
+                return info
+
+        fake_module = ModuleType("yt_dlp")
+        fake_module.YoutubeDL = FakeDownloader
+        with patch.dict("sys.modules", {"yt_dlp": fake_module}):
+            tracks = list(iter_tracks("MADNESS: Project Nexus"))
+
+        self.assertEqual(sources, ["ytsearch1:MADNESS: Project Nexus"])
+        self.assertEqual(tracks[0].title, "MADNESS: Project Nexus")
+
     def test_playback_actor_routes_controls_to_vlc(self) -> None:
         player = Mock()
         player.play.return_value = 0
@@ -2025,12 +3132,16 @@ class MusicControllerTests(unittest.TestCase):
         )
         messages: list[str] = []
         track_events: list[tuple[str, str, float]] = []
+        seek_events: list[tuple[str, float, float]] = []
 
         with patch.dict("sys.modules", {"vlc": fake_vlc}):
             playback = PlaybackController(
                 on_status=messages.append,
                 on_track_event=lambda track, event, seconds: track_events.append(
                     (track.title, event, seconds)
+                ),
+                on_seek_event=lambda track, start, end: seek_events.append(
+                    (track.title, start, end)
                 ),
             )
             playback.add_tracks(
@@ -2060,6 +3171,7 @@ class MusicControllerTests(unittest.TestCase):
                 "https://img.example/cover.jpg",
             )
 
+            time.sleep(0.05)
             playback.send("pause")
             paused = playback.snapshot()
             self.assertTrue(paused["paused"])
@@ -2078,6 +3190,41 @@ class MusicControllerTests(unittest.TestCase):
             [(title, event) for title, event, _seconds in track_events],
             [("Canción", "started"), ("Canción", "stopped")],
         )
+        self.assertGreater(track_events[-1][2], 0)
+        self.assertLess(track_events[-1][2], 1)
+        self.assertEqual(seek_events, [("Canción", 24.0, 30.0)])
+
+    def test_playback_solo_track_replaces_current_and_pending_tracks(self) -> None:
+        player = Mock()
+        player.play.return_value = 0
+        player.get_time.return_value = 0
+        player.event_manager.return_value = Mock()
+        instance = Mock()
+        instance.media_player_new.return_value = player
+        fake_vlc = SimpleNamespace(
+            Instance=Mock(return_value=instance),
+            EventType=SimpleNamespace(
+                MediaPlayerEndReached=1,
+                MediaPlayerEncounteredError=2,
+            ),
+        )
+
+        with patch.dict("sys.modules", {"vlc": fake_vlc}):
+            playback = PlaybackController(on_status=Mock())
+            playback.add_tracks(
+                [
+                    Track("Actual", 120, "https://stream.test/current"),
+                    Track("En cola", 120, "https://stream.test/queued"),
+                ]
+            )
+            playback.play_solo_track(
+                Track("Solicitada", 120, "https://stream.test/solo")
+            )
+
+            state = playback.snapshot()
+            self.assertEqual(state["title"], "Solicitada")
+            self.assertEqual(state["queued"], [])
+            playback.close()
 
     def test_restored_track_resumes_when_requested(self) -> None:
         player = Mock()
@@ -2341,6 +3488,190 @@ class MusicControllerTests(unittest.TestCase):
                 )
             finally:
                 playback.close()
+
+    def test_playback_start_error_reports_failure_and_advances_queue(self) -> None:
+        player = Mock()
+        player.play.side_effect = [-1, 0]
+        player.get_time.return_value = 0
+        player.event_manager.return_value = Mock()
+        instance = Mock()
+        instance.media_player_new.return_value = player
+        fake_vlc = SimpleNamespace(
+            Instance=Mock(return_value=instance),
+            EventType=SimpleNamespace(
+                MediaPlayerEndReached=1,
+                MediaPlayerEncounteredError=2,
+            ),
+        )
+        events: list[tuple[str, str]] = []
+
+        with patch.dict("sys.modules", {"vlc": fake_vlc}):
+            playback = PlaybackController(
+                on_status=lambda _message: None,
+                on_track_event=lambda track, event, _seconds: events.append(
+                    (track.title, event)
+                ),
+            )
+            try:
+                playback.add_tracks(
+                    [
+                        Track("Fallida", 120, "https://stream.test/expired"),
+                        Track("Siguiente", 90, "https://stream.test/next"),
+                    ]
+                )
+                deadline = time.monotonic() + 2
+                state = playback.snapshot()
+                while (
+                    state["title"] != "Siguiente"
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.01)
+                    state = playback.snapshot()
+
+                self.assertEqual(state["title"], "Siguiente")
+                self.assertEqual(state["queued"], [])
+                self.assertIn(("Fallida", "error"), events)
+            finally:
+                playback.close()
+
+    def test_play_next_keeps_current_and_existing_queue_order(self) -> None:
+        player = Mock()
+        player.play.return_value = 0
+        player.get_time.return_value = 0
+        player.event_manager.return_value = Mock()
+        instance = Mock()
+        instance.media_player_new.return_value = player
+        fake_vlc = SimpleNamespace(
+            Instance=Mock(return_value=instance),
+            EventType=SimpleNamespace(
+                MediaPlayerEndReached=1,
+                MediaPlayerEncounteredError=2,
+            ),
+        )
+
+        with patch.dict("sys.modules", {"vlc": fake_vlc}):
+            playback = PlaybackController(on_status=lambda _message: None)
+            try:
+                playback.add_tracks(
+                    [
+                        Track("Actual", 120, "https://stream.test/current"),
+                        Track(
+                            "Primera pendiente",
+                            90,
+                            "https://stream.test/first",
+                        ),
+                        Track(
+                            "Segunda pendiente",
+                            80,
+                            "https://stream.test/second",
+                        ),
+                    ]
+                )
+                playback.add_tracks(
+                    [
+                        Track(
+                            "Solicitada",
+                            100,
+                            "https://stream.test/requested",
+                        )
+                    ],
+                    play_next=True,
+                )
+
+                state = playback.snapshot()
+                self.assertEqual(state["title"], "Actual")
+                self.assertEqual(
+                    state["queued"],
+                    [
+                        "Solicitada",
+                        "Primera pendiente",
+                        "Segunda pendiente",
+                    ],
+                )
+            finally:
+                playback.close()
+
+    def test_replace_current_keeps_queue_and_then_continues_it(self) -> None:
+        player = Mock()
+        player.play.return_value = 0
+        player.get_time.return_value = 0
+        manager = Mock()
+        callbacks: dict[int, Callable[..., None]] = {}
+        manager.event_attach.side_effect = (
+            lambda event_type, callback: callbacks.__setitem__(
+                event_type,
+                callback,
+            )
+        )
+        player.event_manager.return_value = manager
+        instance = Mock()
+        instance.media_player_new.return_value = player
+        fake_vlc = SimpleNamespace(
+            Instance=Mock(return_value=instance),
+            EventType=SimpleNamespace(
+                MediaPlayerEndReached=1,
+                MediaPlayerEncounteredError=2,
+            ),
+        )
+
+        with patch.dict("sys.modules", {"vlc": fake_vlc}):
+            playback = PlaybackController(on_status=lambda _message: None)
+            try:
+                playback.add_tracks(
+                    [
+                        Track("Actual", 120, "https://stream.test/current"),
+                        Track(
+                            "Primera pendiente",
+                            90,
+                            "https://stream.test/first",
+                        ),
+                        Track(
+                            "Segunda pendiente",
+                            80,
+                            "https://stream.test/second",
+                        ),
+                    ]
+                )
+                playback.replace_current_track(
+                    Track(
+                        "Solicitada",
+                        100,
+                        "https://stream.test/requested",
+                    )
+                )
+
+                state = playback.snapshot()
+                self.assertEqual(state["title"], "Solicitada")
+                self.assertEqual(
+                    state["queued"],
+                    ["Primera pendiente", "Segunda pendiente"],
+                )
+
+                callbacks[1](None)
+                deadline = time.monotonic() + 2
+                state = playback.snapshot()
+                while (
+                    state["title"] != "Primera pendiente"
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.01)
+                    state = playback.snapshot()
+                self.assertEqual(state["title"], "Primera pendiente")
+                self.assertEqual(state["queued"], ["Segunda pendiente"])
+            finally:
+                playback.close()
+
+    def test_restoring_saved_history_keeps_playback_worker_alive(self) -> None:
+        playback = PlaybackController(on_status=lambda _message: None)
+        try:
+            playback.restore_history(
+                [Track("Anterior", 120, "https://stream.test/previous")]
+            )
+            state = playback.snapshot()
+            self.assertTrue(state["can_previous"])
+            self.assertTrue(playback._thread.is_alive())
+        finally:
+            playback.close()
 
     def test_playback_supports_previous_track_and_repeat_current(self) -> None:
         player = Mock()

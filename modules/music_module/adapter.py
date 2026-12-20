@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from core.contracts import EventHandler, ModuleRequest, ModuleResponse
-from modules.music_module.library import MusicLibrary
+from modules.music_module.genre_metadata import MusicBrainzGenreResolver
 from modules.music_module.music_controller import ThaniaMusicController
+from modules.music_module.storage.library import MusicLibrary
 
 
 class MusicModule:
@@ -15,8 +16,10 @@ class MusicModule:
     module_id = "musica"
 
     def __init__(self) -> None:
+        library = MusicLibrary()
         self._controller = ThaniaMusicController(
-            music_library=MusicLibrary(),
+            music_library=library,
+            genre_resolver=MusicBrainzGenreResolver(library),
         )
 
     def start(self) -> None:

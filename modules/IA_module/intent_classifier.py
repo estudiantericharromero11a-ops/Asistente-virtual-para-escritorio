@@ -12,8 +12,9 @@ from modules.model_settings import load_model_preferences
 
 _CANDIDATO_MEDIA = re.compile(
     r"\b(?:pausa|pausar|reanuda|reanudar|continua|continuar|"
-    r"deten|detener|stop|volumen|reproduce|reproducir|escucha|escuchar|"
-    r"toca|tocar|pon|ponme|poner|"
+    r"deten|detener|stop|volumen|reproduce(?:me)?|reproducir|"
+    r"escucha|escuchar|"
+    r"toca|tocar|pon|ponme|poner|colocame|"
     r"coloca|colocar|busca|buscar|agrega|agregar|anade|anadir|"
     r"mete|meter|encola|encolar|cola|cancion|musica|mix|playlist|"
     r"letra|verso|fragmento)\b"
@@ -29,18 +30,45 @@ _ORDEN_ENCOLAR = re.compile(
     r"\s*[:,-]?\s*(.+)$",
     re.IGNORECASE,
 )
+_ORDEN_CANCION_ESPECIFICA = re.compile(
+    r"^\s*(?:por favor\s+)?"
+    r"(?:pon(?:me)?|coloca(?:me)?|col[oó]came|"
+    r"reproduce(?:me)?|reprod[uú]ceme|agrega|añade|anade)\s+"
+    r"(?:la|una)?\s*canci[oó]n"
+    r"(?:\s+(?:llamada|que se llama|titulada))?\s+"
+    r"(.+?)\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_SOLICITUD_CANCION_UNICA = re.compile(
+    r"\b(?:una|la|esta|esa)?\s*canci[oó]n\b|\buna\s+pista\b",
+    re.IGNORECASE,
+)
 _VERBO_ORDEN_MUSICAL = (
     r"pon(?:me)?|poner|coloca(?:r)?|agrega(?:r)?|añade|anade|"
-    r"añadir|anadir|mete(?:r)?|encola(?:r)?|reproduce|reproducir"
+    r"añadir|anadir|mete(?:r)?|encola(?:r)?|"
+    r"reproduce(?:me)?|reprod[uú]ceme|reproducir|"
+    r"coloca(?:me)?|col[oó]came"
 )
 _SEPARADOR_ORDENES_MUSICALES = re.compile(
-    rf"\s+y\s+(?:(?:tambien|también)\s+)?"
+    rf"\s+(?:(?:y\s+)?(?:luego|despu[eé]s)\s+|"
+    rf"y\s+(?:(?:tambien|también)\s+)?)"
     rf"(?=(?:{_VERBO_ORDEN_MUSICAL})\b)",
     re.IGNORECASE,
 )
 _INICIO_ORDEN_MUSICAL = re.compile(
     rf"^\s*(?:(?:tambien|también)\s+)?"
     rf"(?:{_VERBO_ORDEN_MUSICAL})\b",
+    re.IGNORECASE,
+)
+_COMENTARIO_DE_GUSTO = re.compile(
+    r"\b(?:me\s+(?:gusta|gusto|gustaba|encanta|encanto|encantaba)|"
+    r"no\s+me\s+(?:gusta|gusto|gustaba))\b",
+    re.IGNORECASE,
+)
+_ORDEN_MUSICAL_EXPLICITA = re.compile(
+    r"\b(?:pausa(?:r)?|reanuda(?:r)?|continua(?:r)?|retoma(?:r)?|"
+    r"deten(?:er)?|stop|resume|reproduce(?:me)?|reproducir|"
+    r"pon(?:me)?|coloca(?:r)?|agrega(?:r)?|anade|mete(?:r)?)\b",
     re.IGNORECASE,
 )
 _SALUDO_INICIAL = re.compile(
@@ -78,6 +106,9 @@ _INSTRUCCIONES = (
     "completa en query. Si el usuario pega un enlace multimedia, conserva el "
     "enlace completo en query. Si pide buscar una canción por una frase de su "
     "letra, usa la frase literal como query y no inventes título o artista. "
+    "Si pide una canción específica en singular, devuelve solo esa canción "
+    "en track (y el artista en artist si se menciona); no pidas una mezcla ni "
+    "recomendaciones. "
     "Para pedidos por contexto, referencia, género o estado de ánimo, conserva "
     "esa descripción como query y deja track/artist vacíos salvo que el "
     "usuario mencione explícitamente un título o artista. Para una petición "
@@ -122,7 +153,10 @@ _INSTRUCCIONES = (
     'JSON: {"intent":"set_volume","query":"","track":"","artist":"",'
     '"level":30}\n'
     "Usuario: ¿Qué es la música?\n"
-    'JSON: {"intent":"chat","query":"","track":"","artist":""}'
+    'JSON: {"intent":"chat","query":"","track":"","artist":""}\n'
+    "Usuario: cuéntame un cuento y luego reproduce una canción\n"
+    "Tarea musical: reproduce una canción\n"
+    'JSON: {"intent":"play_music","query":"música","track":"","artist":""}'
 )
 
 MediaAction = Literal[
@@ -143,6 +177,7 @@ class MediaIntent:
     level: int | None = None
     track: str = ""
     artist: str = ""
+    single_track: bool = False
 
 
 def detectar_intencion_media(
@@ -162,16 +197,41 @@ def detectar_intenciones_media(
 ) -> tuple[MediaIntent, ...]:
     """Clasifica cada orden musical explícita de un mensaje compuesto."""
     intenciones: list[MediaIntent] = []
-    solicitudes = _separar_ordenes_musicales(texto)
-    for solicitud in solicitudes:
-        intencion = _detectar_intencion_media(
-            solicitud,
-            model=model,
-            force_source_query=len(solicitudes) > 1,
-        )
+    tareas = clasificar_solicitudes_compuestas(texto, model=model)
+    for _solicitud, intencion in tareas:
         if intencion is not None:
             intenciones.append(intencion)
     return tuple(intenciones)
+
+
+def clasificar_solicitudes_compuestas(
+    texto: str,
+    *,
+    model: str | None = None,
+) -> tuple[tuple[str, MediaIntent | None], ...]:
+    """Conserva el texto de cada tarea y clasifica solo las órdenes musicales."""
+    solicitudes = separar_solicitudes_compuestas(texto)
+    return tuple(
+        (
+            solicitud,
+            _detectar_intencion_media(
+                solicitud,
+                model=model,
+                force_source_query=len(solicitudes) > 1,
+            ),
+        )
+        for solicitud in solicitudes
+    )
+
+
+def separar_solicitudes_compuestas(texto: str) -> tuple[str, ...]:
+    """Separa las tareas unidas a una orden musical explícita."""
+    return _separar_ordenes_musicales(texto)
+
+
+def es_inicio_orden_musical(texto: str) -> bool:
+    """Indica si una cláusula comienza con un verbo de orden musical."""
+    return _INICIO_ORDEN_MUSICAL.match(texto) is not None
 
 
 def _detectar_intencion_media(
@@ -197,16 +257,33 @@ def _detectar_intencion_media(
     normalizado = _normalizar(texto)
     enlace = _ENLACE_MEDIA.search(texto)
     if enlace is not None:
+        url = enlace.group(0).rstrip(".,;:!?)]}")
         return MediaIntent(
             action="play_music",
-            query=enlace.group(0).rstrip(".,;:!?)]}"),
+            query=url,
+            single_track=not _es_url_playlist(url),
         )
     if re.match(r"^(?:como|que|cuales)\b", normalizado.lstrip("¿¡ \t")):
         return None
     if _CANDIDATO_MEDIA.search(normalizado) is None:
         return None
+    if (
+        _COMENTARIO_DE_GUSTO.search(normalizado) is not None
+        and _ORDEN_MUSICAL_EXPLICITA.search(normalizado) is None
+    ):
+        return None
 
     texto_sin_saludo = _SALUDO_INICIAL.sub("", texto, count=1).strip()
+    orden_cancion = _ORDEN_CANCION_ESPECIFICA.fullmatch(texto_sin_saludo)
+    if orden_cancion is not None:
+        titulo = orden_cancion.group(1).strip(" \t\"'“”‘’")
+        if titulo:
+            return MediaIntent(
+                action="play_music",
+                query=titulo,
+                track=titulo,
+                single_track=True,
+            )
     solicitud_cola = _ORDEN_ENCOLAR.search(texto_sin_saludo)
     if solicitud_cola is not None:
         texto_clasificacion = solicitud_cola.group(1).strip()
@@ -297,14 +374,18 @@ def _detectar_intencion_media(
         level=level,
         track=track,
         artist=artist,
+        single_track=(
+            accion == "play_music"
+            and bool(track or _SOLICITUD_CANCION_UNICA.search(texto))
+        ),
     )
 
 
 def _separar_ordenes_musicales(texto: str) -> tuple[str, ...]:
     """Separa órdenes unidas por «y» sin dividir títulos o artistas."""
     solicitudes = tuple(_SEPARADOR_ORDENES_MUSICALES.split(texto.strip()))
-    if len(solicitudes) < 2 or any(
-        _INICIO_ORDEN_MUSICAL.match(solicitud) is None
+    if len(solicitudes) < 2 or not any(
+        _INICIO_ORDEN_MUSICAL.match(solicitud) is not None
         for solicitud in solicitudes
     ):
         return (texto,)
@@ -319,3 +400,8 @@ def _normalizar(texto: str) -> str:
         for caracter in descompuesto
         if not unicodedata.combining(caracter)
     )
+
+
+def _es_url_playlist(url: str) -> bool:
+    parsed_url = url.casefold()
+    return "list=" in parsed_url or "/playlist" in parsed_url

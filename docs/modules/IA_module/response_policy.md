@@ -31,6 +31,12 @@ si el mensaje coincide con un saludo reconocido o contiene una petición breve
 (por ejemplo, “en pocas palabras”, “respuesta corta”, “solo la respuesta”,
 “resúmelo”, “breve” o “en una frase”).
 
+Después detecta peticiones explícitas de entregas extensas, como código,
+programas, proyectos, guías, manuales o documentación completos, guías largas,
+novelas e historias extensas. Estas reciben una política detallada por partes:
+una primera entrega acotada, con un cierre natural y una pregunta para continuar.
+Una petición breve tiene prioridad sobre estas señales.
+
 En otro caso acumula complejidad:
 
 - +2 por señales explicativas (por ejemplo, “paso a paso”, “detallado”,
@@ -43,8 +49,9 @@ En otro caso acumula complejidad:
 Una puntuación de 2 o más elige `detallada`. Si no llega a ese nivel, las
 señales de resumen eligen `breve`; el resto elige `normal`. Por tanto, si un
 mensaje incluye señales detalladas y de resumen, la clasificación detallada
-tiene prioridad. La heurística es textual y no analiza el significado de forma
-general.
+tiene prioridad. Las señales de entrega extensa son explícitas y textuales; no
+predicen con exactitud cuánto contenido generará el modelo para una solicitud
+ambigua.
 
 La función no llama al modelo ni conserva estado. La extensión efectiva queda
 sujeta al comportamiento de Ollama y al modelo.

@@ -13,12 +13,12 @@ from collections import deque
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 
 from core.process_log import log_process
-from modules.music_module.library import music_track_key
+from modules.music_module.storage.library import music_track_key
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,8 @@ class Track:
     source_url: str | None = None
     playlist_title: str = field(default="", compare=False, repr=False)
     longform_allowed: bool = field(default=False, compare=False, repr=False)
+    playback_origin: str = field(default="unknown", compare=False, repr=False)
+    view_count: int | None = None
 
 
 def resolve_track(query: str) -> Track:
@@ -70,7 +72,8 @@ def iter_playlist_tracks(query: str) -> Generator[Track, None, None]:
         "skip_download": True,
         "extract_flat": "in_playlist",
         "socket_timeout": 15,
-        "retries": 0,
+        "retries": 1,
+        "extractor_retries": 1,
     }
     skipped_entries = 0
     resolved_count = 0
@@ -110,6 +113,7 @@ def iter_playlist_tracks(query: str) -> Generator[Track, None, None]:
                 source_id=source_id,
                 source_url=_track_source_url(item),
                 playlist_title=playlist_title,
+                view_count=_track_view_count(item),
             )
     if skipped_entries:
         log_process(
@@ -145,10 +149,10 @@ def iter_tracks(
     if not parsed.scheme and _looks_like_media_url(target):
         target = f"https://{target}"
         parsed = urlsplit(target)
-    if parsed.scheme:
-        if parsed.scheme not in {"http", "https"}:
-            raise ValueError("El enlace debe usar HTTP o HTTPS.")
+    if parsed.scheme.casefold() in {"http", "https"}:
         source = target
+    elif "://" in target:
+        raise ValueError("El enlace debe usar HTTP o HTTPS.")
     else:
         source = f"ytsearch{result_limit}:{target}"
 
@@ -163,12 +167,13 @@ def iter_tracks(
 
     options = {
         "format": "bestaudio/best",
-        "noplaylist": False,
+        "noplaylist": not _is_explicit_youtube_playlist(target),
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
         "socket_timeout": 15,
-        "retries": 0,
+        "retries": 1,
+        "extractor_retries": 1,
     }
     skipped_entries = 0
     resolved_count = 0
@@ -208,6 +213,7 @@ def iter_tracks(
                         genre=_track_genre(item),
                         source_id=_track_source_id(item),
                         source_url=_track_source_url(item),
+                        view_count=_track_view_count(item),
                     )
                 except Exception as error:
                     skipped_entries += 1
@@ -291,6 +297,7 @@ def iter_tracks(
                 source_id=_track_source_id(item),
                 source_url=_track_source_url(item),
                 playlist_title=playlist_title,
+                view_count=_track_view_count(item),
             )
     if skipped_entries:
         log_process(
@@ -348,6 +355,19 @@ def _playlist_entry_url(item: dict[str, Any]) -> str | None:
     }:
         return webpage_url
     return None
+
+
+def _is_explicit_youtube_playlist(source: str) -> bool:
+    parsed = urlsplit(source)
+    if (parsed.hostname or "").casefold() not in {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+    }:
+        return False
+    return bool(parse_qs(parsed.query).get("list"))
 
 
 def _is_spotify_url(value: str) -> bool:
@@ -499,6 +519,13 @@ def _track_artist(info: dict[str, Any]) -> str:
     return ""
 
 
+def _track_view_count(info: dict[str, Any]) -> int | None:
+    value = info.get("view_count")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 def _track_source_id(info: dict[str, Any]) -> str | None:
     source_id = info.get("id")
     return source_id.strip() if isinstance(source_id, str) and source_id.strip() else None
@@ -513,13 +540,18 @@ def _track_source_url(info: dict[str, Any]) -> str | None:
 
 
 def _track_genre(info: dict[str, Any]) -> str:
-    genre = info.get("genre")
-    if isinstance(genre, str) and genre.strip():
-        return genre.strip()
-    if isinstance(genre, list):
-        genres = [item.strip() for item in genre if isinstance(item, str) and item.strip()]
-        if genres:
-            return ", ".join(genres)
+    for key in ("genre", "genres"):
+        genre = info.get(key)
+        if isinstance(genre, str) and genre.strip():
+            return genre.strip()
+        if isinstance(genre, list):
+            genres = [
+                item.strip()
+                for item in genre
+                if isinstance(item, str) and item.strip()
+            ]
+            if genres:
+                return ", ".join(genres)
     return ""
 
 
@@ -531,9 +563,11 @@ class PlaybackController:
         *,
         on_status: Callable[[str], None],
         on_track_event: Callable[[Track, str, float], None] | None = None,
+        on_seek_event: Callable[[Track, float, float], None] | None = None,
     ) -> None:
         self._on_status = on_status
         self._on_track_event = on_track_event
+        self._on_seek_event = on_seek_event
         self._commands: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._state_lock = threading.Lock()
         self._state: dict[str, Any] = {
@@ -596,6 +630,40 @@ class PlaybackController:
         if errors:
             raise RuntimeError(errors[0])
 
+    def play_solo_track(self, track: Track) -> None:
+        """Reproduce una pista y descarta la cola y la interrupción actuales."""
+        if not isinstance(track, Track):
+            raise TypeError("Se requiere una pista válida.")
+        if is_long_compilation(track) and not track.longform_allowed:
+            raise ValueError(
+                "La pista supera el límite musical y no fue solicitada explícitamente."
+            )
+        completed = threading.Event()
+        errors: list[str] = []
+        self._commands.put(("solo", (track, completed, errors)))
+        if not completed.wait(timeout=10):
+            raise TimeoutError("VLC no respondió al iniciar la canción solicitada.")
+        if errors:
+            raise RuntimeError(errors[0])
+
+    def replace_current_track(self, track: Track) -> None:
+        """Reemplaza la pista actual y conserva la cola pendiente."""
+        if not isinstance(track, Track):
+            raise TypeError("Se requiere una pista válida.")
+        if is_long_compilation(track) and not track.longform_allowed:
+            raise ValueError(
+                "La pista supera el límite y no fue solicitada explícitamente."
+            )
+        completed = threading.Event()
+        errors: list[str] = []
+        self._commands.put(("replace_current", (track, completed, errors)))
+        if not completed.wait(timeout=10):
+            raise TimeoutError(
+                "VLC no respondió al reemplazar la canción actual."
+            )
+        if errors:
+            raise RuntimeError(errors[0])
+
     def restore_session(
         self,
         current_track: Track,
@@ -629,6 +697,11 @@ class PlaybackController:
             raise TimeoutError("VLC no respondió al restaurar la sesión musical.")
         if errors:
             raise RuntimeError(errors[0])
+
+    def restore_history(self, tracks: list[Track]) -> None:
+        """Añade el historial previo sin detener la pista actual."""
+        if tracks:
+            self._commands.put(("restore_history", tuple(tracks)))
 
     def move_queue_item(self, source_index: int, target_index: int) -> None:
         completed = threading.Event()
@@ -742,6 +815,23 @@ class PlaybackController:
         end_callback = None
         error_callback = None
         running = True
+        listened_seconds = 0.0
+        last_listening_tick = time.monotonic()
+        last_playback_active = False
+        interrupted_listening: dict[int, float] = {}
+
+        def accrue_listening_time() -> None:
+            nonlocal listened_seconds, last_listening_tick, last_playback_active
+            now = time.monotonic()
+            if current is not None and not paused and last_playback_active:
+                listened_seconds += max(0.0, now - last_listening_tick)
+            last_playback_active = (
+                current is not None
+                and not paused
+                and player is not None
+                and bool(player.is_playing())
+            )
+            last_listening_tick = now
 
         def detach_callbacks() -> None:
             nonlocal end_callback, error_callback
@@ -791,8 +881,8 @@ class PlaybackController:
             if self._on_track_event is None:
                 return
             if played_seconds is None:
-                elapsed_ms = player.get_time() if player is not None else 0
-                played_seconds = max(0.0, elapsed_ms / 1000)
+                accrue_listening_time()
+                played_seconds = listened_seconds if track is current else 0.0
             try:
                 self._on_track_event(track, event, played_seconds)
             except Exception as error:
@@ -803,13 +893,37 @@ class PlaybackController:
                 )
                 self._notify(f"No pude guardar el historial musical: {error}")
 
+        def report_seek_event(
+            track: Track,
+            from_seconds: float,
+            to_seconds: float,
+        ) -> None:
+            if self._on_seek_event is None:
+                return
+            try:
+                self._on_seek_event(track, from_seconds, to_seconds)
+            except Exception as error:
+                log_process(
+                    "music",
+                    f"No se pudo guardar el adelanto de reproducción: {error}",
+                    status="ERROR",
+                )
+                self._notify(f"No pude guardar el adelanto musical: {error}")
+
         def clear_current(
             stop_player: bool,
             outcome: str | None = None,
+            preserve_listening: bool = False,
         ) -> None:
             nonlocal current, paused, generation, current_is_interrupted
+            nonlocal listened_seconds, last_listening_tick
+            nonlocal last_playback_active
             if current is not None and outcome is not None:
-                report_track_event(current, outcome)
+                accrue_listening_time()
+                report_track_event(current, outcome, listened_seconds)
+            elif current is not None and preserve_listening:
+                accrue_listening_time()
+                interrupted_listening[id(current)] = listened_seconds
             generation += 1
             detach_callbacks()
             if stop_player and player is not None:
@@ -820,6 +934,9 @@ class PlaybackController:
             current = None
             paused = False
             current_is_interrupted = False
+            listened_seconds = 0.0
+            last_listening_tick = time.monotonic()
+            last_playback_active = False
 
         def track_is_playable(track: Track) -> bool:
             return not is_long_compilation(track) or track.longform_allowed
@@ -841,6 +958,8 @@ class PlaybackController:
         ) -> None:
             nonlocal current, paused, replay_track, current_is_interrupted
             nonlocal end_callback, error_callback, generation
+            nonlocal listened_seconds, last_listening_tick
+            nonlocal last_playback_active
             if current is not None or (
                 not pending and track_override is None
             ):
@@ -857,6 +976,7 @@ class PlaybackController:
                         "La pista supera el límite y no fue solicitada explícitamente."
                     )
                 return
+            started_reported = False
             try:
                 ensure_player()
                 track = (
@@ -865,6 +985,12 @@ class PlaybackController:
                     else track_override
                 )
                 current = track
+                listened_seconds = (
+                    interrupted_listening.pop(id(track), 0.0)
+                    if not record_started
+                    else 0.0
+                )
+                last_listening_tick = time.monotonic()
                 paused = False
                 current_is_interrupted = is_interrupted
                 track_generation = generation + 1
@@ -903,8 +1029,13 @@ class PlaybackController:
                     player.pause()
                     paused = True
                 generation = track_generation
+                last_listening_tick = time.monotonic()
+                last_playback_active = (
+                    not start_paused and bool(player.is_playing())
+                )
                 if record_started:
                     report_track_event(track, "started", restore_position)
+                    started_reported = True
                 if start_paused:
                     self._notify(f"Restauré «{track.title}» en pausa.")
                 else:
@@ -917,6 +1048,8 @@ class PlaybackController:
                     error_sink.append(str(error))
                 title = current.title if current else "la canción"
                 self._notify(f"No se pudo reproducir «{title}»: {error}")
+                if current is not None and not started_reported:
+                    report_track_event(current, "error")
                 if current is None and track_override is None:
                     pending.clear()
                 replay_track = None
@@ -942,7 +1075,12 @@ class PlaybackController:
             return False
 
         while running:
-            action, value = self._commands.get()
+            try:
+                action, value = self._commands.get(timeout=0.25)
+            except queue.Empty:
+                accrue_listening_time()
+                continue
+            accrue_listening_time()
 
             add_completed = None
             if action == "add":
@@ -999,7 +1137,10 @@ class PlaybackController:
                             player.pause()
                     else:
                         omit_unrequested_longform(current)
-                    clear_current(stop_player=True)
+                    clear_current(
+                        stop_player=True,
+                        preserve_listening=True,
+                    )
                 start_next(
                     track_override=track,
                     is_interrupted=bool(interrupted_tracks),
@@ -1010,12 +1151,42 @@ class PlaybackController:
                 if current is None and not errors:
                     errors.append("No se pudo iniciar la pista solicitada.")
                 completed.set()
+            elif action == "solo":
+                track, completed, errors = value
+                if current is not None:
+                    clear_current(stop_player=True, outcome="stopped")
+                pending.clear()
+                interrupted_tracks.clear()
+                replay_track = None
+                repeat_mode = "off"
+                if track_is_playable(track):
+                    start_next(track_override=track, error_sink=errors)
+                else:
+                    omit_unrequested_longform(track)
+                if current is None and not errors:
+                    errors.append("No se pudo iniciar la pista solicitada.")
+                completed.set()
+            elif action == "replace_current":
+                track, completed, errors = value
+                if current is not None:
+                    clear_current(stop_player=True, outcome="stopped")
+                interrupted_tracks.clear()
+                replay_track = None
+                if track_is_playable(track):
+                    start_next(track_override=track, error_sink=errors)
+                else:
+                    omit_unrequested_longform(track)
+                if current is None and not errors:
+                    errors.append("No se pudo iniciar la pista solicitada.")
+                completed.set()
             elif action == "pause":
                 if current is None:
                     self._notify("No hay ninguna canción para pausar.")
                 elif not paused:
                     player.pause()
                     paused = True
+                    last_listening_tick = time.monotonic()
+                    last_playback_active = False
                     self._notify("Reproducción pausada.")
             elif action == "resume":
                 if current is None:
@@ -1023,6 +1194,8 @@ class PlaybackController:
                 elif paused:
                     player.pause()
                     paused = False
+                    last_listening_tick = time.monotonic()
+                    last_playback_active = bool(player.is_playing())
                     self._notify("Reproducción reanudada.")
             elif action == "skip":
                 if current is None:
@@ -1138,6 +1311,8 @@ class PlaybackController:
                             error_sink=errors,
                         )
                 completed.set()
+            elif action == "restore_history":
+                history[0:0] = value
             elif action == "session_start":
                 if current is not None:
                     clear_current(stop_player=True, outcome="stopped")
@@ -1195,6 +1370,7 @@ class PlaybackController:
                 if current is not None and not paused:
                     player.pause()
                     paused = True
+                    last_playback_active = False
                 self._notify("Reproducción pausada; conservé la canción y la cola.")
             elif action == "volume":
                 volume = value
@@ -1210,8 +1386,15 @@ class PlaybackController:
                 ):
                     self._notify("La posición está fuera de la canción.")
                 else:
+                    old_position = max(0.0, player.get_time() / 1000)
                     if player.set_time(value) == -1:
                         self._notify("VLC no pudo cambiar la posición.")
+                    else:
+                        report_seek_event(
+                            current,
+                            old_position,
+                            max(0.0, value / 1000),
+                        )
             elif action == "ended":
                 event_generation, event_kind = value
                 if current is not None and event_generation == generation:
@@ -1222,7 +1405,7 @@ class PlaybackController:
                             report_track_event(
                                 ended_track,
                                 "completed",
-                                ended_track.duration,
+                                listened_seconds,
                             )
                             if not history or history[-1] is not ended_track:
                                 history.append(ended_track)
@@ -1246,7 +1429,7 @@ class PlaybackController:
                             report_track_event(
                                 ended_track,
                                 "completed",
-                                ended_track.duration,
+                                listened_seconds,
                             )
                             if repeat_mode == "track":
                                 pending.appendleft(ended_track)
@@ -1311,6 +1494,8 @@ class PlaybackController:
                             "source_id": current.source_id,
                             "source_url": current.source_url,
                             "longform_allowed": current.longform_allowed,
+                            "playback_origin": current.playback_origin,
+                            "view_count": current.view_count,
                         }
                         if current is not None
                         else None
@@ -1325,6 +1510,8 @@ class PlaybackController:
                             "source_id": track.source_id,
                             "source_url": track.source_url,
                             "longform_allowed": track.longform_allowed,
+                            "playback_origin": track.playback_origin,
+                            "view_count": track.view_count,
                         }
                         for track in pending
                     ],
@@ -1338,6 +1525,8 @@ class PlaybackController:
                             "source_id": track.source_id,
                             "source_url": track.source_url,
                             "longform_allowed": track.longform_allowed,
+                            "playback_origin": track.playback_origin,
+                            "view_count": track.view_count,
                         }
                         for track in history
                     ],

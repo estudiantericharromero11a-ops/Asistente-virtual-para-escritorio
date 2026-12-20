@@ -6,45 +6,76 @@ import math
 import queue
 import random
 import threading
-import unicodedata
+import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qs, urlsplit
 
 from core.contracts import EventHandler, ModuleRequest, ModuleResponse
 from core.process_log import log_process
+from modules.music_module.analysis.audio_features import analyze_track_audio
 from modules.music_module.desktop_player import (
     PlaybackController,
     Track,
     iter_playlist_tracks,
-    format_duration,
     is_long_compilation,
     iter_tracks,
 )
-from modules.music_module.library import (
+from modules.music_module.storage.library import (
+    MUSIC_HISTORY_LIMIT,
     MusicLibrary,
-    MusicPreference,
-    MusicProfile,
+    PLAYBACK_ORIGINS,
     PlaybackHistoryEntry,
     music_track_key,
+    music_track_signature,
 )
-from modules.music_module.recommendations import build_recommendations
-from modules.music_module.session_manager import MusicSessionManager
-from modules.music_module.music_settings import MusicBehaviorSettings
+from modules.music_module.analysis.recommendations import (
+    build_recommendations,
+    classify_playback_event,
+    score_track_candidate,
+)
+from modules.music_module.analysis.music_metrics import (
+    ListeningMetrics,
+    calculate_listening_metrics,
+)
+from modules.music_module.sessions.manager import MusicSessionManager
+from modules.music_module.storage.settings import MusicBehaviorSettings
+from modules.music_module.controller_support.helpers import (
+    _artist_history_key,
+    _find_music_profile,
+    _format_history,
+    _format_music_preferences,
+    _format_playlist_import_error,
+    _is_broad_music_query,
+    _is_explicit_media_url,
+    _is_media_url,
+    _is_playlist_playback_source,
+    _music_track_matches,
+    _normalize_music_text,
+    _rank_single_track_candidates,
+    _validate_youtube_playlist_url,
+)
 
 StatusCallback = Callable[[str], None]
 MusicPreferencesProvider = Callable[[], list[str]]
-SearchJob = (
-    tuple[int, int, str, bool | None, int]
-    | tuple[int, int, str, bool | None, int, bool]
-    | tuple[int, int, str, bool | None, int, bool, bool]
-    | tuple[int, int, str, bool | None, int, bool, bool, bool]
-    | tuple[int, int, str, bool | None, int, bool, bool, bool, bool]
-)
+GenreResolver = Callable[[str], str]
+SearchJob = tuple[
+    int,
+    int,
+    str,
+    bool | None,
+    int,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    str,
+]
 ARTIST_SEARCH_LIMIT = 10
+MAX_AUDIO_ANALYSIS_DURATION_SECONDS = 600
 
 
 class ThaniaMusicController:
@@ -55,9 +86,11 @@ class ThaniaMusicController:
         *,
         on_status: StatusCallback | None = None,
         music_library: MusicLibrary | None = None,
+        genre_resolver: GenreResolver | None = None,
     ) -> None:
         self._status_callback = on_status
         self._music_library = music_library
+        self._genre_resolver = genre_resolver
         self._started = False
         self._closed = False
         self._profile_generation = 0
@@ -71,25 +104,45 @@ class ThaniaMusicController:
             tuple[int, int, bool, str],
         ] = {}
         self._search_jobs: queue.Queue[SearchJob | None] = queue.Queue()
+        self._audio_analysis_jobs: queue.Queue[
+            tuple[int, str, str, str] | None
+        ] = queue.Queue(maxsize=100)
         self._search_thread: threading.Thread | None = None
+        self._audio_analysis_thread: threading.Thread | None = None
         self._playback: PlaybackController | None = None
         self._music_preferences_provider: MusicPreferencesProvider | None = None
         self._behavior_settings = MusicBehaviorSettings()
         self._saved_playback_session: dict[str, object] | None = None
+        self._restoring_saved_playback_session = False
+        self._saved_session_restore_thread: threading.Thread | None = None
         self._last_mix_is_new_profile = False
         self._feedback_pending: tuple[Track, str, threading.Timer] | None = None
         self._queue_refill_timer: threading.Timer | None = None
+        self._queue_rerank_timer: threading.Timer | None = None
+        self._recent_short_skip: tuple[str, float] | None = None
         self._queue_clear_confirmation: threading.Timer | None = None
         self._pending_taste_confirmation: dict[str, object] | None = None
         self._taste_confirmation_timer: threading.Timer | None = None
         self._feedback_tracks_since_prompt = 0
         self._feedback_next_prompt = random.randint(5, 8)
         self._mix_artist_history: deque[str] = deque(maxlen=20)
+        self._mix_seen_generation = -1
+        self._mix_seen_track_signatures: set[str] = set()
+        self._queue_seen_generation = -1
+        self._queue_seen_track_signatures: set[str] = set()
         self._session_duration_minutes = 30
         self._auto_stop_session_id: int | None = None
         self._track_contexts: dict[str, str] = {}
+        self._stream_refresh_attempted: set[str] = set()
+        self._stream_refresh_requests: dict[int, str] = {}
+        self._single_track_requests: set[int] = set()
+        self._single_track_pending_keys: set[str] = set()
+        self._single_track_keys: set[str] = set()
         self._current_track_context = ""
         self._state_lock = threading.RLock()
+        self._history_lock = threading.RLock()
+        self._suppressed_history_track_keys: set[str] = set()
+        self._active_history_track_key = ""
         self._status_lock = threading.Lock()
         self._session_manager = MusicSessionManager(
             self._on_session_limit_reached,
@@ -102,13 +155,23 @@ class ThaniaMusicController:
                 return
             self._started = True
             self._closed = False
+            self._restoring_saved_playback_session = False
+            self._saved_session_restore_thread = None
             self._queue_generation += 1
             self._search_jobs = queue.Queue()
             self._pending_sources.clear()
+            self._stream_refresh_attempted.clear()
+            self._stream_refresh_requests.clear()
+            self._single_track_requests.clear()
+            self._single_track_pending_keys.clear()
+            self._single_track_keys.clear()
+            self._suppressed_history_track_keys.clear()
+            self._active_history_track_key = ""
             self._search_active = 0
             self._playback = PlaybackController(
                 on_status=self._notify,
                 on_track_event=self._record_track_event,
+                on_seek_event=self._record_seek_event,
             )
             if self._music_library is not None:
                 self._behavior_settings = (
@@ -126,6 +189,15 @@ class ThaniaMusicController:
                 daemon=True,
             )
             self._search_thread.start()
+            self._audio_analysis_jobs = queue.Queue(maxsize=100)
+            if self._music_library is not None:
+                self._audio_analysis_thread = threading.Thread(
+                    target=self._audio_analysis_worker,
+                    args=(self._audio_analysis_jobs,),
+                    name="thania-music-audio-analysis",
+                    daemon=True,
+                )
+                self._audio_analysis_thread.start()
         log_process("music", "Reproductor de escritorio preparado", status="OK")
         self._import_legacy_preferences()
 
@@ -165,6 +237,7 @@ class ThaniaMusicController:
                 self._feedback_pending = None
                 if pending is not None:
                     pending[2].cancel()
+        self._schedule_queue_rerank()
         return settings
 
     def is_busy(self) -> bool:
@@ -174,6 +247,7 @@ class ThaniaMusicController:
                 self._pending_sources
                 or self._search_active
                 or self._playlist_import_jobs
+                or self._restoring_saved_playback_session
                 or self._session_manager.has_session()
                 or self._feedback_pending is not None
                 or self._pending_taste_confirmation is not None
@@ -193,6 +267,8 @@ class ThaniaMusicController:
         announce: bool = True,
         allow_longform: bool = False,
         interrupt_current: bool = False,
+        single_track: bool = False,
+        playback_origin: str = "manual",
     ) -> None:
         """Busca una canción en segundo plano y la añade a la cola."""
         if not isinstance(source, str) or not source.strip():
@@ -209,17 +285,28 @@ class ThaniaMusicController:
             raise TypeError("allow_longform debe ser booleano.")
         if not isinstance(interrupt_current, bool):
             raise TypeError("interrupt_current debe ser booleano.")
+        if not isinstance(single_track, bool):
+            raise TypeError("single_track debe ser booleano.")
+        if playback_origin not in PLAYBACK_ORIGINS:
+            raise ValueError(f"Origen de reproducción no válido: {playback_origin}.")
         blocked_message = ""
+        blocked_suggestion = False
         query = source.strip()
+        if (
+            playback_origin == "manual"
+            and _is_playlist_playback_source(query)
+        ):
+            playback_origin = "playlist"
         with self._state_lock:
             self._ensure_started()
             block = (
                 self._music_library.matching_music_query(query)
                 if self._music_library is not None
-                and not avoid_negative
                 else None
             )
-            if block is not None:
+            if block is not None and avoid_negative:
+                blocked_suggestion = True
+            elif block is not None:
                 self._set_pending_taste_confirmation(
                     {
                         "kind": "reactivate",
@@ -234,12 +321,19 @@ class ThaniaMusicController:
                     "¿Quieres desbloquearlo y reproducirlo?"
                 )
             else:
-                if not interrupt_current:
+                if single_track:
+                    self._cancel_active_session_locked()
+                    if self._queue_refill_timer is not None:
+                        self._queue_refill_timer.cancel()
+                        self._queue_refill_timer = None
+                elif not interrupt_current:
                     self._cancel_active_session_locked()
                 request_id = self._next_request_id
                 self._next_request_id += 1
                 generation = self._queue_generation
                 self._pending_sources.append((request_id, query))
+                if single_track:
+                    self._single_track_requests.add(request_id)
                 if artist:
                     artist_result_limit = random.randint(
                         self._behavior_settings.artist_focus_min,
@@ -248,7 +342,7 @@ class ThaniaMusicController:
                 else:
                     artist_result_limit = (
                         5
-                        if avoid_negative or use_preferences is True
+                        if single_track or avoid_negative or use_preferences is True
                         else 1
                     )
                 self._search_jobs.put(
@@ -262,8 +356,17 @@ class ThaniaMusicController:
                         avoid_negative,
                         allow_longform,
                         interrupt_current,
+                        single_track,
+                        playback_origin,
                     )
                 )
+        if blocked_suggestion:
+            log_process(
+                "music",
+                f"Se omitió una búsqueda automática bloqueada: {query}",
+                status="WARN",
+            )
+            return
         if blocked_message:
             self._notify(blocked_message)
             return
@@ -337,6 +440,7 @@ class ThaniaMusicController:
                     "artist": entry.artist,
                     "genre": entry.genre,
                     "outcome": entry.outcome,
+                    "playback_origin": entry.playback_origin,
                 }
                 for entry in self._music_library.list_history(
                     20
@@ -475,7 +579,6 @@ class ThaniaMusicController:
                 return ModuleResponse(
                     {"text": "No pude identificar qué quieres excluir."}
                 )
-            self._refill_queue_if_needed()
             return ModuleResponse(
                 {
                     "text": (
@@ -673,7 +776,6 @@ class ThaniaMusicController:
                 tracks=removed_tracks,
                 feedback_ids=feedback_ids,
             )
-            self._refill_queue_if_needed()
             if block.expires_at is not None:
                 message = (
                     f"Entendido, excluiré {resolved_value} durante "
@@ -710,7 +812,6 @@ class ThaniaMusicController:
                 value=resolved_value,
                 tracks=removed_tracks,
             )
-            self._refill_queue_if_needed()
             return ModuleResponse(
                 {
                     "text": (
@@ -1122,7 +1223,17 @@ class ThaniaMusicController:
 
     def _refill_queue_if_needed(self) -> None:
         with self._state_lock:
-            if self._closed or not self._started or self._playback is None:
+            if (
+                self._closed
+                or not self._started
+                or self._playback is None
+                or self._single_track_requests
+                or self._single_track_keys
+                or (
+                    self._music_library is not None
+                    and not self._music_library.recommendations_enabled()
+                )
+            ):
                 return
         state = self.player_state()
         queued_tracks = state.get("queued_tracks", [])
@@ -1144,18 +1255,24 @@ class ThaniaMusicController:
                 [],
                 self._behavior_settings,
             )[:needed]
-        if status == "active" and session_id is not None:
-            with self._state_lock:
+        with self._state_lock:
+            if (
+                self._music_library is not None
+                and not self._music_library.recommendations_enabled()
+            ):
+                return
+            if status == "active" and session_id is not None:
                 for source in sources:
                     self._enqueue_session_search_locked(session_id, source)
-        else:
-            for source in sources:
-                self.enqueue(
-                    source,
-                    use_preferences=False,
-                    avoid_negative=True,
-                    announce=False,
-                )
+            else:
+                for source in sources:
+                    self.enqueue(
+                        source,
+                        use_preferences=False,
+                        avoid_negative=True,
+                        announce=False,
+                        playback_origin="autoplay",
+                    )
 
     def _schedule_queue_refill(self) -> None:
         with self._state_lock:
@@ -1193,6 +1310,7 @@ class ThaniaMusicController:
             response=response,
             context=context,
         )
+        self._schedule_queue_rerank()
 
     def _find_queue_track(self, query: str) -> tuple[int, PlaybackController]:
         if not isinstance(query, str) or not query.strip():
@@ -1351,6 +1469,7 @@ class ThaniaMusicController:
                     entry.source,
                     use_preferences=False,
                     allow_longform=True,
+                    playback_origin="playlist",
                 )
         return len(entries)
 
@@ -1435,6 +1554,12 @@ class ThaniaMusicController:
             raise TypeError("auto_stop debe ser booleano.")
         with self._state_lock:
             self._ensure_started()
+            if (
+                source is None
+                and self._music_library is not None
+                and not self._music_library.recommendations_enabled()
+            ):
+                return None
             if self._music_library is not None:
                 self._music_library.clear_session_music_blocks()
             if source is None:
@@ -1490,6 +1615,9 @@ class ThaniaMusicController:
             library = self._music_library
             provider = self._music_preferences_provider
             settings = self._behavior_settings
+        if library is not None and not library.recommendations_enabled():
+            self._last_mix_is_new_profile = False
+            return ""
         self._last_mix_is_new_profile = False
         state = self.player_state()
         if state["active"] and state["paused"] and settings.resume_session:
@@ -1505,7 +1633,7 @@ class ThaniaMusicController:
             self._import_legacy_preferences()
             preferences = library.list_preferences()
             favorites = library.list_favorites()
-            history = library.list_history(100)
+            history = library.list_history(settings.history_context_limit)
             feedback = library.list_feedback(100)
             sources = self._personalized_mix_sources(
                 preferences,
@@ -1550,7 +1678,7 @@ class ThaniaMusicController:
             for entry in reversed(recent_artist_entries):
                 if entry.artist:
                     self._mix_artist_history.append(
-                        entry.artist.casefold().strip()
+                        _artist_history_key(entry.artist)
                     )
         for index, source in enumerate(sources):
             self.enqueue(
@@ -1558,6 +1686,7 @@ class ThaniaMusicController:
                 use_preferences=False,
                 avoid_negative=True,
                 announce=index == 0,
+                playback_origin="autoplay",
             )
         return sources[0]
 
@@ -1660,11 +1789,16 @@ class ThaniaMusicController:
         for entry in history:
             if entry.outcome not in ("completed", "skipped"):
                 continue
-            if (
-                entry.outcome == "skipped"
-                and entry.duration > 0
-                and entry.played_seconds / entry.duration < 0.5
-            ):
+            behavior, _ = classify_playback_event(
+                entry.outcome,
+                entry.played_seconds,
+                entry.duration,
+                skip_accidental=entry.skip_accidental,
+                forward_seek_count=entry.forward_seek_count,
+            )
+            if entry.outcome == "completed" and behavior != "complete":
+                continue
+            if entry.outcome == "skipped" and behavior != "late_skip":
                 continue
             if entry.genre:
                 known_genres.append(entry.genre)
@@ -1716,7 +1850,7 @@ class ThaniaMusicController:
             added = 0
             chosen_artists: list[str] = []
             for query, artist in pool:
-                artist_key = artist.casefold()
+                artist_key = _artist_history_key(artist)
                 if artist_key:
                     if (
                         artist_counts.get(artist_key, 0)
@@ -1819,13 +1953,45 @@ class ThaniaMusicController:
     def resume(self) -> None:
         with self._state_lock:
             self._ensure_started()
-            saved_session = self._saved_playback_session
+            if self._restoring_saved_playback_session:
+                return
             playback = self._playback
         if playback is None:
             raise RuntimeError("El reproductor de música no está disponible.")
         state = playback.snapshot()
-        if saved_session is not None and not state["active"]:
-            self._restore_saved_playback_session(saved_session, playback)
+        session_to_restore: dict[str, object] | None = None
+        with self._state_lock:
+            if self._restoring_saved_playback_session:
+                return
+            saved_session = self._saved_playback_session
+            has_pending_searches = bool(
+                self._pending_sources or self._search_active
+            )
+            if (
+                saved_session is not None
+                and not state["active"]
+                and not state["queued"]
+                and not has_pending_searches
+            ):
+                session_to_restore = saved_session
+                self._restoring_saved_playback_session = True
+        if session_to_restore is not None:
+            restore_thread = threading.Thread(
+                target=self._restore_saved_playback_session_in_background,
+                args=(session_to_restore, playback),
+                name="thania-music-session-restore",
+                daemon=True,
+            )
+            with self._state_lock:
+                self._saved_session_restore_thread = restore_thread
+            try:
+                restore_thread.start()
+            except Exception:
+                with self._state_lock:
+                    if self._saved_session_restore_thread is restore_thread:
+                        self._saved_session_restore_thread = None
+                        self._restoring_saved_playback_session = False
+                raise
             return
         if not state["active"]:
             with self._state_lock:
@@ -1880,6 +2046,39 @@ class ThaniaMusicController:
             )
             if not isinstance(interrupt_current, bool):
                 raise ValueError("interrupt_current debe ser booleano.")
+            single_track = request.payload.get("single_track", False)
+            if not isinstance(single_track, bool):
+                raise ValueError("single_track debe ser booleano.")
+            if (
+                self._music_library is not None
+                and (
+                    request.action == "play"
+                    or (
+                        request.action == "enqueue"
+                        and single_track
+                        and not artist
+                    )
+                )
+            ):
+                matching_playlist = next(
+                    (
+                        name
+                        for name, _ in self._music_library.list_playlists()
+                        if name.casefold() == source.strip().casefold()
+                    ),
+                    None,
+                )
+                if matching_playlist is not None:
+                    count = self.play_playlist(matching_playlist)
+                    song_label = "canción" if count == 1 else "canciones"
+                    return ModuleResponse(
+                        {
+                            "text": (
+                                f"Buscando {count} {song_label} de la playlist "
+                                f"local «{matching_playlist}»."
+                            )
+                        }
+                    )
             self.enqueue(
                 source,
                 use_preferences=use_preferences,
@@ -1887,9 +2086,23 @@ class ThaniaMusicController:
                 play_next=play_next,
                 allow_longform=allow_longform,
                 interrupt_current=interrupt_current,
+                single_track=single_track,
             )
             return ModuleResponse({"text": f"Buscando «{source.strip()}»."})
         if request.action == "play_personalized":
+            if (
+                self._music_library is not None
+                and not self._music_library.recommendations_enabled()
+            ):
+                return ModuleResponse(
+                    {
+                        "text": (
+                            "Las recomendaciones están desactivadas en este "
+                            "perfil. Puedes pedir una canción o artista concreto, "
+                            "o decir «vuelve a recomendar música»."
+                        )
+                    }
+                )
             source = self.play_personalized()
             if not source:
                 if (
@@ -1966,12 +2179,26 @@ class ThaniaMusicController:
                 auto_stop=auto_stop,
             )
             if started is None:
+                recommendations_enabled = (
+                    self._music_library is None
+                    or self._music_library.recommendations_enabled()
+                )
                 return ModuleResponse(
                     {
                         "text": (
-                            "Aún no tengo recomendaciones para iniciar una sesión. "
-                            "Guarda un artista o género como preferencia, añade "
-                            "favoritos o escucha algunas pistas."
+                            (
+                                "Aún no tengo recomendaciones para iniciar una "
+                                "sesión. Guarda un artista o género como "
+                                "preferencia, añade favoritos o escucha algunas "
+                                "pistas."
+                            )
+                            if recommendations_enabled
+                            else (
+                                "Las recomendaciones están desactivadas en este "
+                                "perfil. Puedes iniciar una sesión con una "
+                                "búsqueda concreta o decir «vuelve a recomendar "
+                                "música»."
+                            )
                         )
                     }
                 )
@@ -2041,6 +2268,39 @@ class ThaniaMusicController:
             return ModuleResponse(
                 {"text": f"Playlist local «{name.strip()}» creada."}
             )
+        if request.action == "playlist_delete":
+            name = request.payload.get("name")
+            if not isinstance(name, str):
+                raise ValueError("El nombre de la playlist debe ser texto.")
+            track_count = self._require_music_library().delete_playlist(name)
+            return ModuleResponse(
+                {
+                    "text": (
+                        f"Eliminé la playlist local «{name.strip()}» "
+                        f"y sus {track_count} canciones guardadas."
+                    )
+                }
+            )
+        if request.action == "playlist_rename":
+            name = request.payload.get("name")
+            new_name = request.payload.get("new_name")
+            if not isinstance(name, str) or not isinstance(new_name, str):
+                raise ValueError(
+                    "El nombre actual y el nuevo nombre deben ser texto."
+                )
+            track_count = self._require_music_library().rename_playlist(
+                name,
+                new_name,
+            )
+            return ModuleResponse(
+                {
+                    "text": (
+                        f"Cambié el nombre de la playlist local "
+                        f"«{name.strip()}» a «{new_name.strip()}»; "
+                        f"conserva sus {track_count} canciones."
+                    )
+                }
+            )
         if request.action == "playlist_import":
             source = request.payload.get("source")
             if not isinstance(source, str):
@@ -2089,6 +2349,52 @@ class ThaniaMusicController:
             ]
             return ModuleResponse(
                 {"text": "Tus playlists locales:\n" + "\n".join(lines)}
+            )
+        if request.action == "playlist_show":
+            library = self._require_music_library()
+            name = request.payload.get("name", "")
+            if not isinstance(name, str):
+                raise ValueError("El nombre de la playlist debe ser texto.")
+            playlists = library.list_playlists()
+            if not playlists:
+                return ModuleResponse(
+                    {"text": "Todavía no tienes playlists locales."}
+                )
+            playlist_name = name.strip()
+            if not playlist_name:
+                if len(playlists) != 1:
+                    names = "\n".join(f"- {item[0]}" for item in playlists)
+                    return ModuleResponse(
+                        {
+                            "text": (
+                                "¿De cuál playlist quieres ver las canciones? "
+                                "Tienes estas:\n" + names
+                            ),
+                            "requires_user_input": True,
+                        }
+                    )
+                playlist_name = playlists[0][0]
+            entries = library.get_entries(playlist_name)
+            if not entries:
+                return ModuleResponse(
+                    {
+                        "text": (
+                            f"La playlist local «{playlist_name}» "
+                            "no tiene canciones guardadas."
+                        )
+                    }
+                )
+            lines = [
+                f"{index}. {entry.title}"
+                for index, entry in enumerate(entries, start=1)
+            ]
+            return ModuleResponse(
+                {
+                    "text": (
+                        f"Canciones en la playlist local "
+                        f"«{playlist_name}»:\n" + "\n".join(lines)
+                    )
+                }
             )
         if request.action == "playlist_add":
             name = request.payload.get("name")
@@ -2368,6 +2674,9 @@ class ThaniaMusicController:
                 if deleting_active:
                     self._profile_generation += 1
                     self._saved_playback_session = None
+                    self._mix_seen_generation = -1
+                    self._mix_seen_track_signatures.clear()
+                    self._mix_artist_history.clear()
                     next_profile = library.active_profile()
                     return ModuleResponse(
                         {
@@ -2422,14 +2731,21 @@ class ThaniaMusicController:
                     playback.reset_navigation()
                 profile = library.select_profile(target_profile.name)
                 self._profile_generation += 1
+                self._mix_seen_generation = -1
+                self._mix_seen_track_signatures.clear()
+                self._mix_artist_history.clear()
             return ModuleResponse(
                 {"text": f"Perfil musical cambiado a «{profile.name}»."}
             )
         if request.action == "preferences_list":
             self._import_legacy_preferences()
-            preferences = self._require_music_library().list_preferences()
+            library = self._require_music_library()
+            preferences = library.list_preferences()
+            text = _format_music_preferences(preferences)
+            if not library.recommendations_enabled():
+                text += "\nRecomendaciones automáticas: desactivadas en este perfil."
             return ModuleResponse(
-                {"text": _format_music_preferences(preferences)}
+                {"text": text}
             )
         if request.action == "music_blocks_list":
             entity_type = request.payload.get("entity_type", "")
@@ -2512,6 +2828,31 @@ class ThaniaMusicController:
                     )
                 }
             )
+        if request.action == "music_recommendations_set":
+            enabled = request.payload.get("enabled")
+            if not isinstance(enabled, bool):
+                raise ValueError("enabled debe ser booleano.")
+            with self._state_lock:
+                self._require_music_library().set_recommendations_enabled(enabled)
+                if not enabled:
+                    timer = self._queue_refill_timer
+                    self._queue_refill_timer = None
+                    if timer is not None:
+                        timer.cancel()
+                    rerank_timer = self._queue_rerank_timer
+                    self._queue_rerank_timer = None
+                    if rerank_timer is not None:
+                        rerank_timer.cancel()
+            return ModuleResponse(
+                {
+                    "text": (
+                        "Volveré a recomendar música para este perfil."
+                        if enabled
+                        else "Entendido. No recomendaré música en este perfil "
+                        "hasta que me lo pidas."
+                    )
+                }
+            )
         if request.action == "favorite_toggle":
             state = self.player_state()
             track_key = state.get("track_key")
@@ -2527,6 +2868,7 @@ class ThaniaMusicController:
                 genre=str(state.get("genre", "")),
                 source=title,
             )
+            self._schedule_queue_rerank()
             return ModuleResponse(
                 {
                     "text": (
@@ -2555,15 +2897,53 @@ class ThaniaMusicController:
             limit = request.payload.get("limit", 20)
             if isinstance(limit, bool) or not isinstance(limit, int):
                 raise ValueError("El límite del historial debe ser un entero.")
+            if not 1 <= limit <= 100:
+                raise ValueError("La vista del historial admite entre 1 y 100 canciones.")
             history = self._require_music_library().list_history(limit)
             if not history:
                 return ModuleResponse({"text": "El historial musical está vacío."})
             return ModuleResponse(
                 {"text": _format_history(history)}
             )
+        if request.action == "history_clear":
+            confirmed = request.payload.get("confirmed", False)
+            if not isinstance(confirmed, bool):
+                raise ValueError("La confirmación debe ser booleana.")
+            if not confirmed:
+                return ModuleResponse(
+                    {
+                        "confirmation_required": True,
+                        "text": (
+                            "Esto borrará el historial y los análisis de audio "
+                            "de este perfil, pero conservará favoritos y feedback. "
+                            "Para confirmar, escribe `/music history clear confirm`."
+                        ),
+                    }
+                )
+            deleted = self.clear_history()
+            return ModuleResponse(
+                {
+                    "text": (
+                        f"Borré {deleted} reproducciones del historial del perfil "
+                        "activo. Conservé favoritos y feedback."
+                    )
+                }
+            )
+        if request.action == "listening_metrics":
+            return ModuleResponse({"text": self._format_listening_metrics()})
         if request.action == "recommendations_list":
             self._import_legacy_preferences()
             library = self._require_music_library()
+            if not library.recommendations_enabled():
+                return ModuleResponse(
+                    {
+                        "text": (
+                            "Las recomendaciones están desactivadas en este "
+                            "perfil. Puedes pedir una canción o artista concreto, "
+                            "o decir «vuelve a recomendar música»."
+                        )
+                    }
+                )
             recommendations = build_recommendations(
                 library.list_preferences(),
                 library.list_favorites(),
@@ -2573,6 +2953,10 @@ class ThaniaMusicController:
                 limit=self._behavior_settings.mix_length,
                 feedback=library.list_feedback(100),
                 blocks=library.list_music_blocks(),
+                half_life_days=self._behavior_settings.affinity_half_life_days,
+                session_history_limit=self._behavior_settings.session_affinity_limit,
+                session_weight=self._behavior_settings.session_affinity_weight,
+                audio_features=library.list_audio_features(),
             )
             if not recommendations:
                 return ModuleResponse(
@@ -2585,7 +2969,15 @@ class ThaniaMusicController:
                     }
                 )
             lines = [
-                f"{index}. {item.label} — {item.reason}\n   Escribe: {item.command}"
+                f"{index}. {item.label} ({item.score:.0f}/100) — {item.reason}\n"
+                "   Señales: "
+                + ", ".join(
+                    f"{name.replace('_', ' ')} {value:.0f}"
+                    for name, value in item.score_breakdown.items()
+                    if name != "final"
+                )
+                + "\n"
+                f"   Escribe: {item.command}"
                 for index, item in enumerate(recommendations, start=1)
             ]
             return ModuleResponse(
@@ -2681,6 +3073,105 @@ class ThaniaMusicController:
             return ModuleResponse({"text": f"Volumen ajustado a {level} %."})
         raise ValueError(f"Acción de música no soportada: {request.action}")
 
+    def clear_history(self) -> int:
+        """Borra solo el historial del perfil activo, aunque haya una pista sonando."""
+        library = self._require_music_library()
+        with self._state_lock:
+            playback = self._playback
+        current = playback.snapshot().get("current_track") if playback else None
+        snapshot_key = ""
+        if isinstance(current, Mapping):
+            title = current.get("title")
+            artist = current.get("artist")
+            source_id = current.get("source_id")
+            if isinstance(title, str) and isinstance(artist, str):
+                snapshot_key = music_track_key(
+                    source_id if isinstance(source_id, str) else None,
+                    title,
+                    artist,
+                )
+        with self._history_lock:
+            with self._state_lock:
+                current_key = self._active_history_track_key or snapshot_key
+            deleted = library.clear_history()
+            if current_key:
+                self._suppressed_history_track_keys.add(current_key)
+            return deleted
+
+    def _format_listening_metrics(self) -> str:
+        library = self._require_music_library()
+        now = datetime.now(timezone.utc)
+        current_start = now - timedelta(days=30)
+        previous_start = current_start - timedelta(days=30)
+        history = library.list_history(MUSIC_HISTORY_LIMIT)
+        current = calculate_listening_metrics(
+            history,
+            [],
+            start=current_start,
+            end=now,
+        )
+        previous = calculate_listening_metrics(
+            history,
+            [],
+            start=previous_start,
+            end=current_start,
+        )
+        current = replace(
+            current,
+            favorites_added=library.count_favorites_added(
+                current_start.isoformat(),
+                now.isoformat(),
+            ),
+        )
+        previous = replace(
+            previous,
+            favorites_added=library.count_favorites_added(
+                previous_start.isoformat(),
+                current_start.isoformat(),
+            ),
+        )
+
+        def summarize(label: str, metrics: ListeningMetrics) -> str:
+            completed = metrics.completed
+            skipped = metrics.skipped
+            favorites = metrics.favorites_added
+            artists = metrics.unique_artists
+            plays = metrics.plays
+            rate = metrics.completion_rate * 100
+            diversity = metrics.artist_diversity * 100
+            return (
+                f"{label}: {completed}/{plays} escuchas completas "
+                f"({rate:.0f}%), {skipped} saltos, {favorites} favoritos nuevos, "
+                f"{artists} artistas distintos (diversidad {diversity:.0f}%)."
+            )
+
+        current_rate = current.completion_rate * 100
+        previous_rate = previous.completion_rate * 100
+        rate_change = current_rate - previous_rate
+        change_label = f"{rate_change:+.0f} puntos porcentuales"
+        origin_labels = {
+            "manual": "manual",
+            "playlist": "playlist",
+            "autoplay": "autoplay",
+            "unknown": "desconocido",
+        }
+        source_lines = [
+            f"- {origin_labels.get(origin, origin)}: {completed} completas, "
+            f"{skipped} saltos"
+            for origin, (completed, skipped) in sorted(
+                current.outcomes_by_origin.items()
+            )
+        ]
+        result = [
+            "Métricas locales de escucha (ventanas consecutivas de 30 días):",
+            summarize("Últimos 30 días", current),
+            summarize("30 días anteriores", previous),
+            f"Cambio en la tasa de escucha completa: {change_label}.",
+        ]
+        if source_lines:
+            result.append("Por origen en los últimos 30 días:\n" + "\n".join(source_lines))
+        return "\n".join(result)
+
     def stop(self) -> None:
         """Cierra los trabajadores y libera el reproductor de audio."""
         with self._state_lock:
@@ -2694,6 +3185,8 @@ class ThaniaMusicController:
                 source for _, source in self._pending_sources
             ]
             self._pending_sources.clear()
+            self._stream_refresh_attempted.clear()
+            self._stream_refresh_requests.clear()
             self._session_search_jobs.clear()
             self._playlist_import_jobs.clear()
             pending_feedback = self._feedback_pending
@@ -2704,6 +3197,10 @@ class ThaniaMusicController:
             self._queue_refill_timer = None
             if queue_refill_timer is not None:
                 queue_refill_timer.cancel()
+            queue_rerank_timer = self._queue_rerank_timer
+            self._queue_rerank_timer = None
+            if queue_rerank_timer is not None:
+                queue_rerank_timer.cancel()
             pending_queue_clear = self._queue_clear_confirmation
             self._queue_clear_confirmation = None
             if pending_queue_clear is not None:
@@ -2711,9 +3208,18 @@ class ThaniaMusicController:
             self._clear_taste_confirmation_locked()
             playback = self._playback
             self._playback = None
+            self._active_history_track_key = ""
+            self._suppressed_history_track_keys.clear()
             search_thread = self._search_thread
             self._search_thread = None
             self._search_jobs.put(None)
+        with self._history_lock:
+            while True:
+                try:
+                    self._audio_analysis_jobs.get_nowait()
+                except queue.Empty:
+                    break
+            self._audio_analysis_jobs.put(None)
         if search_thread is not None:
             search_thread.join(timeout=5)
         if self._music_library is not None:
@@ -2774,7 +3280,8 @@ class ThaniaMusicController:
                     response="no_response",
                     context=context,
                 )
-            self._music_library.close()
+            with self._history_lock:
+                self._music_library.close()
         log_process("music", "Reproductor de escritorio cerrado", status="OK")
 
     def _send_control(self, action: str, value: int | None = None) -> None:
@@ -2784,6 +3291,68 @@ class ThaniaMusicController:
         if playback is None:
             raise RuntimeError("El reproductor de música no está disponible.")
         playback.send(action, value)
+
+    def _audio_analysis_worker(
+        self,
+        jobs: queue.Queue[tuple[int, str, str, str] | None],
+    ) -> None:
+        while True:
+            job = jobs.get()
+            if job is None:
+                return
+            profile_id, track_key, title, source_url = job
+            with self._state_lock:
+                if self._closed:
+                    continue
+            try:
+                tempo, energy = analyze_track_audio(source_url)
+            except Exception as error:
+                log_process(
+                    "music",
+                    f"No se pudo analizar el audio de «{title}»: "
+                    f"{type(error).__name__}: {error}",
+                    status="WARN",
+                )
+                with self._state_lock:
+                    closed = self._closed
+                if not closed:
+                    self._notify(
+                        f"No pude analizar el audio de «{title}»; "
+                        "la reproducción no se vio afectada."
+                    )
+                continue
+            with self._history_lock:
+                with self._state_lock:
+                    if self._closed:
+                        continue
+                library = self._music_library
+                if library is None:
+                    continue
+                try:
+                    saved = library.record_audio_features(
+                        profile_id=profile_id,
+                        track_key=track_key,
+                        tempo_bpm=tempo,
+                        energy=energy,
+                    )
+                except Exception as error:
+                    log_process(
+                        "music",
+                        "No se pudieron guardar las características de audio "
+                        f"de «{title}»: {type(error).__name__}: {error}",
+                        status="ERROR",
+                    )
+                    self._notify(
+                        f"No pude guardar el análisis de audio de «{title}»."
+                    )
+                    continue
+                if saved:
+                    log_process(
+                        "music",
+                        f"Análisis de audio local guardado para «{title}».",
+                        status="OK",
+                    )
+                    self._schedule_queue_rerank()
 
     def _search_worker(self) -> None:
         while True:
@@ -2801,6 +3370,12 @@ class ThaniaMusicController:
             avoid_negative = bool(job[6]) if len(job) > 6 else False
             allow_longform = bool(job[7]) if len(job) > 7 else False
             interrupt_current = bool(job[8]) if len(job) > 8 else False
+            single_track = bool(job[9]) if len(job) > 9 else False
+            playback_origin = (
+                str(job[10])
+                if len(job) > 10 and job[10] in PLAYBACK_ORIGINS
+                else "unknown"
+            )
             with self._state_lock:
                 import_job = self._playlist_import_jobs.get(request_id)
             is_current = (
@@ -2811,6 +3386,14 @@ class ThaniaMusicController:
             if not is_current:
                 self._remove_pending_source(request_id)
                 self._remove_session_search(request_id)
+                with self._state_lock:
+                    self._single_track_requests.discard(request_id)
+                    refresh_key = self._stream_refresh_requests.pop(
+                        request_id,
+                        None,
+                    )
+                    if refresh_key is not None:
+                        self._stream_refresh_attempted.discard(refresh_key)
                 if import_job is not None:
                     with self._state_lock:
                         self._playlist_import_jobs.pop(request_id, None)
@@ -2819,24 +3402,67 @@ class ThaniaMusicController:
             with self._state_lock:
                 self._search_active += 1
                 session_id = self._session_search_jobs.get(request_id)
+                if self._queue_seen_generation != generation:
+                    self._queue_seen_generation = generation
+                    self._queue_seen_track_signatures.clear()
+            tracks_added = 0
             try:
+                if avoid_negative and self._music_library is not None:
+                    recent_signatures = (
+                        self._music_library.recent_track_signatures(
+                            self._behavior_settings.history_context_limit
+                        )
+                    )
+                    with self._state_lock:
+                        if self._mix_seen_generation != generation:
+                            self._mix_seen_generation = generation
+                            self._mix_seen_track_signatures = (
+                                recent_signatures
+                            )
+                        else:
+                            self._mix_seen_track_signatures.update(
+                                recent_signatures
+                            )
                 search_query = self._with_preferences(
                     source,
                     use_preferences,
                 )
-                tracks = (
-                    iter_playlist_tracks(search_query)
-                    if import_job is not None
-                    else (
+                if (
+                    avoid_negative
+                    and self._music_library is not None
+                    and self._music_library.matching_music_query(search_query)
+                    is not None
+                ):
+                    log_process(
+                        "music",
+                        "Se omitió una búsqueda automática por contener "
+                        f"una preferencia bloqueada: {source}",
+                        status="WARN",
+                    )
+                    self._remove_pending_source(request_id)
+                    continue
+                if import_job is not None:
+                    tracks = iter_playlist_tracks(search_query)
+                else:
+                    result_limit = max(search_limit, 5) if single_track else search_limit
+                    tracks = (
                         iter_tracks(search_query)
-                        if search_limit == 1
+                        if result_limit == 1
                         else iter_tracks(
                             search_query,
-                            result_limit=search_limit,
+                            result_limit=result_limit,
                         )
                     )
-                )
-                tracks_added = 0
+                    if single_track and not _is_explicit_media_url(search_query):
+                        tracks = (
+                            track
+                            for track in _rank_single_track_candidates(
+                                source,
+                                tracks,
+                            )
+                        )
+                if not callable(getattr(tracks, "close", None)):
+                    tracks = (track for track in tracks)
                 long_compilations_skipped = 0
                 if import_job is not None:
                     tracks_to_import = []
@@ -2977,11 +3603,26 @@ class ThaniaMusicController:
                                     )
                                     continue
                                 track = replace(track, longform_allowed=True)
+                            track = replace(
+                                track,
+                                playback_origin=playback_origin,
+                            )
+                            track = self._enrich_track_genre(track)
                             track_key = music_track_key(
                                 track.source_id,
                                 track.title,
                                 track.artist,
                             )
+                            track_signature = music_track_signature(
+                                track.title,
+                                track.artist,
+                            )
+                            with self._state_lock:
+                                if (
+                                    track_signature
+                                    in self._queue_seen_track_signatures
+                                ):
+                                    continue
                             if (
                                 self._music_library is not None
                                 and self._music_library.matching_music_block(
@@ -3015,13 +3656,17 @@ class ThaniaMusicController:
                                     continue
                                 if (
                                     settings.avoid_recent_tracks
-                                    and track_key
-                                    in self._music_library.recent_track_keys(
-                                        settings.history_context_limit
+                                    and (
+                                        track_key
+                                        in self._music_library.recent_track_keys(
+                                            settings.history_context_limit
+                                        )
+                                        or track_signature
+                                        in self._mix_seen_track_signatures
                                     )
                                 ):
                                     continue
-                                artist_key = track.artist.casefold().strip()
+                                artist_key = _artist_history_key(track.artist)
                                 if artist_key:
                                     artist_dislikes = sum(
                                         entry.response == "dislike"
@@ -3065,7 +3710,26 @@ class ThaniaMusicController:
                                 continue
                             try:
                                 if session_id is None:
-                                    if interrupt_current and tracks_added == 0:
+                                    if single_track and tracks_added == 0:
+                                        with self._state_lock:
+                                            self._single_track_pending_keys.add(
+                                                track_key
+                                            )
+                                            self._single_track_keys.add(track_key)
+                                        try:
+                                            playback.replace_current_track(track)
+                                        except Exception:
+                                            with self._state_lock:
+                                                self._single_track_keys.discard(
+                                                    track_key
+                                                )
+                                            raise
+                                        finally:
+                                            with self._state_lock:
+                                                self._single_track_pending_keys.discard(
+                                                    track_key
+                                                )
+                                    elif interrupt_current and tracks_added == 0:
                                         playback.interrupt_track(track)
                                     elif play_next and tracks_added == 0:
                                         playback.add_tracks(
@@ -3080,6 +3744,9 @@ class ThaniaMusicController:
                                         session_id=session_id,
                                     )
                             except TimeoutError as error:
+                                if single_track:
+                                    with self._state_lock:
+                                        self._single_track_keys.discard(track_key)
                                 if session_id is not None:
                                     self._session_manager.release_track(
                                         session_id,
@@ -3101,8 +3768,21 @@ class ThaniaMusicController:
                                     session_id,
                                     track_key,
                                 )
+                            with self._state_lock:
+                                self._queue_seen_track_signatures.add(
+                                    track_signature
+                                )
+                            if avoid_negative:
+                                with self._state_lock:
+                                    self._mix_seen_track_signatures.add(
+                                        track_signature
+                                    )
                             tracks_added += 1
-                            if avoid_negative or use_preferences is True:
+                            if (
+                                single_track
+                                or avoid_negative
+                                or use_preferences is True
+                            ):
                                 break
             except Exception as error:
                 self._remove_pending_source(request_id)
@@ -3145,6 +3825,13 @@ class ThaniaMusicController:
             finally:
                 with self._state_lock:
                     self._search_active -= 1
+                    self._single_track_requests.discard(request_id)
+                    refresh_key = self._stream_refresh_requests.pop(
+                        request_id,
+                        None,
+                    )
+                    if refresh_key is not None and not tracks_added:
+                        self._stream_refresh_attempted.discard(refresh_key)
                 self._remove_session_search(request_id)
                 with self._state_lock:
                     self._playlist_import_jobs.pop(request_id, None)
@@ -3165,6 +3852,12 @@ class ThaniaMusicController:
                 source,
                 False,
                 ARTIST_SEARCH_LIMIT,
+                False,
+                False,
+                False,
+                False,
+                False,
+                "autoplay",
             )
         )
 
@@ -3188,6 +3881,8 @@ class ThaniaMusicController:
             return []
         self._import_legacy_preferences()
         library = self._music_library
+        if not library.recommendations_enabled():
+            return []
         recommendations = build_recommendations(
             library.list_preferences(),
             library.list_favorites(),
@@ -3197,6 +3892,10 @@ class ThaniaMusicController:
             limit=self._behavior_settings.mix_length,
             feedback=library.list_feedback(100),
             blocks=library.list_music_blocks(),
+            half_life_days=self._behavior_settings.affinity_half_life_days,
+            session_history_limit=self._behavior_settings.session_affinity_limit,
+            session_weight=self._behavior_settings.session_affinity_weight,
+            audio_features=library.list_audio_features(),
         )
         sources = []
         for recommendation in recommendations:
@@ -3264,34 +3963,54 @@ class ThaniaMusicController:
             preferences = provider() if provider is not None else []
         else:
             self._import_legacy_preferences()
-            preferences = [
-                item.value
-                for item in self._music_library.list_preferences()
-            ]
-            recommendations = build_recommendations(
-                self._music_library.list_preferences(),
-                self._music_library.list_favorites(),
-                self._music_library.list_history(
-                    self._behavior_settings.history_context_limit
-                ),
-                limit=self._behavior_settings.mix_length,
-                feedback=self._music_library.list_feedback(100),
-                blocks=self._music_library.list_music_blocks(),
-            )
-            for recommendation in recommendations:
-                command, separator, value = recommendation.command.partition(" ")
-                if (
-                    separator
-                    and command in ("/artist", "/play")
-                    and value.strip()
-                    and all(
-                        value.casefold() != existing.casefold()
-                        for existing in preferences
+            preferences = []
+            for item in self._music_library.list_preferences():
+                blocked = self._music_library.matching_music_block(
+                    title="",
+                    artist=(
+                        item.value
+                        if item.category == "artist"
+                        else ""
+                    ),
+                    genre=(
+                        item.value
+                        if item.category in ("genre", "style")
+                        else ""
+                    ),
+                )
+                if blocked is None:
+                    preferences.append(item.value)
+            if self._music_library.recommendations_enabled():
+                recommendations = build_recommendations(
+                    self._music_library.list_preferences(),
+                    self._music_library.list_favorites(),
+                    self._music_library.list_history(
+                        self._behavior_settings.history_context_limit
+                    ),
+                    limit=self._behavior_settings.mix_length,
+                    feedback=self._music_library.list_feedback(100),
+                    blocks=self._music_library.list_music_blocks(),
+                    half_life_days=self._behavior_settings.affinity_half_life_days,
+                    session_history_limit=self._behavior_settings.session_affinity_limit,
+                    session_weight=self._behavior_settings.session_affinity_weight,
+                    audio_features=self._music_library.list_audio_features(),
+                )
+                for recommendation in recommendations:
+                    command, separator, value = (
+                        recommendation.command.partition(" ")
                     )
-                ):
-                    preferences.append(value.strip())
-                if len(preferences) >= 3:
-                    break
+                    if (
+                        separator
+                        and command in ("/artist", "/play")
+                        and value.strip()
+                        and all(
+                            value.casefold() != existing.casefold()
+                            for existing in preferences
+                        )
+                    ):
+                        preferences.append(value.strip())
+                    if len(preferences) >= 3:
+                        break
         return (
             f"{source} {' '.join(preferences[:3])}"
             if preferences
@@ -3381,38 +4100,48 @@ class ThaniaMusicController:
             history_data, list
         ):
             raise ValueError("La cola o el historial guardados no son válidos.")
-        if isinstance(current_data, Mapping):
-            current_track = self._resolve_saved_track(current_data)
-        else:
-            current_track = None
-        queued_tracks = [
-            self._resolve_saved_track(track)
-            for track in queued_data
-            if isinstance(track, Mapping)
-        ]
-        if current_track is None and queued_tracks:
-            current_track = queued_tracks.pop(0)
-        history_tracks = [
-            self._resolve_saved_track(track)
-            for track in history_data[-4:]
-            if isinstance(track, Mapping)
-        ]
         pending_searches = snapshot.get("pending_searches", [])
         if not isinstance(pending_searches, list) or any(
             not isinstance(query, str) or not query.strip()
             for query in pending_searches
         ):
             raise ValueError("Las búsquedas guardadas no son válidas.")
+        queued_queries = [
+            self._saved_track_search(track)
+            for track in queued_data
+            if isinstance(track, Mapping)
+        ]
+        if not isinstance(current_data, Mapping) and queued_queries:
+            current_query = queued_queries.pop(0)
+            current_data = {
+                "title": current_query[0],
+                "source_url": current_query[0],
+                "longform_allowed": current_query[1],
+                "playback_origin": current_query[2],
+            }
+        current_track = (
+            self._resolve_saved_track(current_data)
+            if isinstance(current_data, Mapping)
+            else None
+        )
         if current_track is None:
-            if not pending_searches:
+            if not queued_queries and not pending_searches:
                 raise ValueError("No hay contenido guardado para reanudar.")
+            for query, allow_longform, playback_origin in queued_queries:
+                if not self._restore_is_active(playback):
+                    return
+                self.enqueue(
+                    query,
+                    use_preferences=False,
+                    allow_longform=allow_longform,
+                    playback_origin=playback_origin,
+                )
             for query in pending_searches:
-                self.enqueue(query)
-            library = self._music_library
-            if library is not None:
-                library.clear_playback_session()
-            with self._state_lock:
-                self._saved_playback_session = None
+                if not self._restore_is_active(playback):
+                    return
+                self.enqueue(query, playback_origin="unknown")
+            self._restore_saved_history(history_data, playback)
+            self._clear_restored_playback_session(playback)
             return
         position = snapshot.get("position_seconds", 0.0)
         if (
@@ -3435,29 +4164,149 @@ class ThaniaMusicController:
             or not 0 <= volume <= 100
         ):
             raise ValueError("El volumen guardado no es válido.")
+        if not self._restore_is_active(playback):
+            return
         playback.restore_session(
             current_track,
-            queued_tracks,
-            history_tracks,
+            [],
+            [],
             float(position),
             repeat_mode,
             shuffle,
             volume,
         )
+        for query, allow_longform, playback_origin in queued_queries:
+            if not self._restore_is_active(playback):
+                return
+            self.enqueue(
+                query,
+                use_preferences=False,
+                allow_longform=allow_longform,
+                playback_origin=playback_origin,
+            )
         for query in pending_searches:
-            self.enqueue(query)
-        library = self._music_library
-        if library is not None:
-            library.clear_playback_session()
+            if not self._restore_is_active(playback):
+                return
+            self.enqueue(query, playback_origin="unknown")
+        self._restore_saved_history(history_data, playback)
+        self._clear_restored_playback_session(playback)
+
+    def _restore_saved_playback_session_in_background(
+        self,
+        snapshot: Mapping[str, object],
+        playback: PlaybackController,
+    ) -> None:
+        try:
+            self._restore_saved_playback_session(snapshot, playback)
+        except Exception as error:
+            if self._restore_is_active(playback):
+                log_process(
+                    "music",
+                    f"No se pudo reanudar la sesión guardada: "
+                    f"{type(error).__name__}: {error}",
+                    status="ERROR",
+                )
+                self._notify(
+                    f"No pude reanudar la sesión musical guardada: {error}"
+                )
+        finally:
+            with self._state_lock:
+                if (
+                    self._saved_session_restore_thread
+                    is threading.current_thread()
+                ):
+                    self._restoring_saved_playback_session = False
+
+    def _restore_is_active(self, playback: PlaybackController) -> bool:
         with self._state_lock:
+            return not self._closed and self._playback is playback
+
+    def _clear_restored_playback_session(
+        self,
+        playback: PlaybackController,
+    ) -> None:
+        with self._state_lock:
+            if self._closed or self._playback is not playback:
+                return
+            if self._music_library is not None:
+                self._music_library.clear_playback_session()
             self._saved_playback_session = None
 
+    def _restore_saved_history(
+        self,
+        history_data: list[object],
+        playback: PlaybackController,
+    ) -> None:
+        try:
+            import yt_dlp
+        except ImportError as error:
+            log_process(
+                "music",
+                f"No pude restaurar el historial guardado: {error}",
+                status="WARN",
+            )
+            return
+
+        errors = (
+            yt_dlp.utils.DownloadError,
+            LookupError,
+            OSError,
+            RuntimeError,
+            ValueError,
+        )
+        restored_history = []
+        for track_data in history_data[-4:]:
+            if not isinstance(track_data, Mapping):
+                continue
+            if not self._restore_is_active(playback):
+                return
+            try:
+                restored_history.append(
+                    self._resolve_saved_track(track_data)
+                )
+            except errors as error:
+                log_process(
+                    "music",
+                    f"No pude restaurar una pista anterior: {error}",
+                    status="WARN",
+                )
+        if restored_history and self._restore_is_active(playback):
+            playback.restore_history(restored_history)
+
     @staticmethod
-    def _resolve_saved_track(track_data: Mapping[str, object]) -> Track:
+    def _saved_track_search(
+        track_data: Mapping[str, object],
+    ) -> tuple[str, bool, str]:
         title = track_data.get("title")
         artist = track_data.get("artist", "")
         source_url = track_data.get("source_url")
         longform_allowed = track_data.get("longform_allowed", False)
+        playback_origin = track_data.get("playback_origin", "unknown")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("Una canción guardada no tiene un título válido.")
+        if not isinstance(artist, str):
+            artist = ""
+        if not isinstance(source_url, str) or not source_url.strip():
+            source_url = None
+        if not isinstance(longform_allowed, bool):
+            raise ValueError("El permiso de formato largo guardado no es válido.")
+        if playback_origin not in PLAYBACK_ORIGINS:
+            raise ValueError("El origen de reproducción guardado no es válido.")
+        query = source_url or " ".join(
+            part for part in (title.strip(), artist.strip()) if part
+        )
+        return query, longform_allowed, str(playback_origin)
+
+    def _resolve_saved_track(
+        self,
+        track_data: Mapping[str, object],
+    ) -> Track:
+        title = track_data.get("title")
+        artist = track_data.get("artist", "")
+        source_url = track_data.get("source_url")
+        longform_allowed = track_data.get("longform_allowed", False)
+        playback_origin = track_data.get("playback_origin", "unknown")
+        view_count = track_data.get("view_count")
         saved_duration = track_data.get("duration")
         if not isinstance(title, str) or not title.strip():
             raise ValueError("Una canción guardada no tiene un título válido.")
@@ -3469,6 +4318,14 @@ class ThaniaMusicController:
             raise ValueError(
                 "El permiso de formato largo guardado no es válido."
             )
+        if view_count is not None and (
+            isinstance(view_count, bool)
+            or not isinstance(view_count, int)
+            or view_count < 0
+        ):
+            raise ValueError("La popularidad guardada de la canción no es válida.")
+        if playback_origin not in PLAYBACK_ORIGINS:
+            raise ValueError("El origen de reproducción guardado no es válido.")
         if saved_duration is not None and (
             not isinstance(saved_duration, (int, float))
             or isinstance(saved_duration, bool)
@@ -3482,12 +4339,29 @@ class ThaniaMusicController:
         track = next(iter_tracks(query, result_limit=1), None)
         if track is None:
             raise LookupError(f"No se pudo resolver la canción guardada «{title}».")
+        saved_genre = track_data.get("genre")
+        genre = track.genre
+        if not genre and isinstance(saved_genre, str):
+            genre = saved_genre
         if saved_duration is not None:
             track = replace(
                 track,
                 duration=max(track.duration, float(saved_duration)),
             )
-        return replace(track, longform_allowed=longform_allowed)
+        return replace(
+            track,
+            genre=genre,
+            longform_allowed=longform_allowed,
+            playback_origin=str(playback_origin),
+            view_count=view_count,
+        )
+
+    def _enrich_track_genre(self, track: Track) -> Track:
+        resolver = self._genre_resolver
+        if track.genre.strip() or resolver is None or not track.artist.strip():
+            return track
+        genre = resolver(track.artist).strip()
+        return replace(track, genre=genre) if genre else track
 
     def _ensure_started(self) -> None:
         if not self._started or self._closed:
@@ -3525,22 +4399,117 @@ class ThaniaMusicController:
                 status="OK",
             )
 
+    def _schedule_stream_refresh(self, track: Track) -> bool:
+        if not track.source_url:
+            return False
+        track_key = music_track_key(
+            track.source_id,
+            track.title,
+            track.artist,
+        )
+        with self._state_lock:
+            if self._closed:
+                return False
+            if track_key in self._stream_refresh_attempted:
+                self._stream_refresh_attempted.discard(track_key)
+                return False
+            self._stream_refresh_attempted.add(track_key)
+            request_id = self._next_request_id
+            self._next_request_id += 1
+            self._stream_refresh_requests[request_id] = track_key
+            self._pending_sources.append((request_id, track.source_url))
+            self._search_jobs.put(
+                (
+                    request_id,
+                    self._queue_generation,
+                    track.source_url,
+                    False,
+                    1,
+                    True,
+                    False,
+                    track.longform_allowed,
+                    False,
+                    False,
+                    track.playback_origin,
+                )
+            )
+        return True
+
     def _record_track_event(
         self,
         track: Track,
         event: str,
         played_seconds: float,
     ) -> None:
-        if event == "completed":
-            self._schedule_queue_refill()
-        library = self._music_library
-        if library is None:
-            return
+        with self._history_lock:
+            self._record_track_event_locked(track, event, played_seconds)
+
+    def _record_track_event_locked(
+        self,
+        track: Track,
+        event: str,
+        played_seconds: float,
+    ) -> None:
         track_key = music_track_key(
             track.source_id,
             track.title,
             track.artist,
         )
+        with self._state_lock:
+            if event == "started":
+                self._suppressed_history_track_keys.discard(track_key)
+                self._active_history_track_key = track_key
+            suppress_history = track_key in self._suppressed_history_track_keys
+            if suppress_history and event in (
+                "completed",
+                "error",
+                "skipped",
+                "stopped",
+            ):
+                self._suppressed_history_track_keys.discard(track_key)
+            if (
+                self._active_history_track_key == track_key
+                and event in ("completed", "error", "skipped", "stopped")
+            ):
+                self._active_history_track_key = ""
+            is_single_track = track_key in self._single_track_keys
+            replacing_same_track = (
+                event == "stopped"
+                and track_key in self._single_track_pending_keys
+            )
+            if (
+                event in ("completed", "error", "skipped", "stopped")
+                and not replacing_same_track
+            ):
+                self._single_track_keys.discard(track_key)
+            if event in ("completed", "skipped", "stopped"):
+                self._stream_refresh_attempted.discard(track_key)
+            recent_skip = self._recent_short_skip
+            if event == "skipped" and played_seconds < 3:
+                self._recent_short_skip = (track_key, time.monotonic())
+            elif event == "started" and recent_skip is not None:
+                self._recent_short_skip = None
+        if event == "completed" and not is_single_track:
+            self._schedule_queue_refill()
+        library = self._music_library
+        if event == "error":
+            refresh_scheduled = (
+                self._schedule_stream_refresh(track)
+                if not suppress_history
+                else False
+            )
+            if refresh_scheduled:
+                self._notify(
+                    f"El stream de «{track.title}» falló o venció. "
+                    "Intentaré renovar el enlace una vez; la cola se conserva."
+                )
+            else:
+                self._notify(
+                    f"El stream de «{track.title}» falló o venció. "
+                    "No pude renovarlo automáticamente; la cola se conserva."
+                )
+        if library is None or suppress_history:
+            return
         if event == "started":
             with self._state_lock:
                 self._current_track_context = self._track_contexts.get(
@@ -3551,30 +4520,202 @@ class ThaniaMusicController:
             event=event,
             track_key=track_key,
             title=track.title,
+            playback_origin=track.playback_origin,
             artist=track.artist,
             genre=track.genre,
             source=track.title,
             duration=track.duration,
             played_seconds=played_seconds,
         )
+        if event in ("completed", "skipped"):
+            self._schedule_queue_rerank()
+        if event == "started" and recent_skip is not None:
+            recent_key, skipped_at = recent_skip
+            if recent_key == track_key and time.monotonic() - skipped_at <= 5:
+                library.mark_latest_skip_accidental(track_key)
+        if event in ("completed", "skipped"):
+            self._queue_track_audio_analysis(
+                library,
+                track,
+                track_key,
+            )
         with self._state_lock:
             settings = self._behavior_settings
             context = self._current_track_context
-        if (
-            event == "skipped"
-            and settings.feedback_enabled
-            and played_seconds < 30
-        ):
-            library.record_feedback(
-                track_key=track_key,
-                title=track.title,
-                artist=track.artist,
-                genre=track.genre,
-                response="skip",
-                context=context,
-            )
-        elif event == "completed" and settings.feedback_enabled:
+        if event == "completed" and settings.feedback_enabled:
             self._maybe_prompt_for_feedback(track, track_key, context)
+
+    def _record_seek_event(
+        self,
+        track: Track,
+        from_seconds: float,
+        to_seconds: float,
+    ) -> None:
+        with self._history_lock:
+            self._record_seek_event_locked(track, from_seconds, to_seconds)
+
+    def _record_seek_event_locked(
+        self,
+        track: Track,
+        from_seconds: float,
+        to_seconds: float,
+    ) -> None:
+        track_key = music_track_key(
+            track.source_id,
+            track.title,
+            track.artist,
+        )
+        with self._state_lock:
+            if track_key in self._suppressed_history_track_keys:
+                return
+        if self._music_library is None:
+            return
+        self._music_library.record_seek_event(
+            track_key=track_key,
+            from_seconds=from_seconds,
+            to_seconds=to_seconds,
+        )
+
+    def _queue_track_audio_analysis(
+        self,
+        library: MusicLibrary,
+        track: Track,
+        track_key: str,
+    ) -> None:
+        if track_key in library.list_audio_features():
+            return
+        if (
+            not math.isfinite(track.duration)
+            or not 10 <= track.duration <= MAX_AUDIO_ANALYSIS_DURATION_SECONDS
+        ):
+            log_process(
+                "music",
+                f"Se omitió el análisis de «{track.title}»: duración desconocida "
+                "o superior a diez minutos.",
+                status="WARN",
+            )
+            return
+        source_url = track.source_url
+        if not source_url and track.source_id:
+            source_url = f"https://www.youtube.com/watch?v={track.source_id}"
+        if not source_url:
+            return
+        profile_id = library.active_profile().id
+        try:
+            self._audio_analysis_jobs.put_nowait(
+                (profile_id, track_key, track.title, source_url)
+            )
+        except queue.Full:
+            log_process(
+                "music",
+                f"Se omitió el análisis de audio de «{track.title}»: "
+                "la cola de análisis está llena.",
+                status="WARN",
+            )
+            self._notify(
+                "La cola de análisis está ocupada; continuaré reproduciendo música."
+            )
+
+    def _schedule_queue_rerank(self) -> None:
+        with self._state_lock:
+            if self._closed or not self._started:
+                return
+            if self._queue_rerank_timer is not None:
+                self._queue_rerank_timer.cancel()
+            timer = threading.Timer(0.1, self._rerank_pending_queue)
+            timer.daemon = True
+            self._queue_rerank_timer = timer
+            timer.start()
+
+    def _rerank_pending_queue(self) -> None:
+        library = self._music_library
+        with self._state_lock:
+            playback = self._playback
+            settings = self._behavior_settings
+            if self._closed or playback is None or library is None:
+                return
+        if not library.recommendations_enabled():
+            return
+        state = self.player_state()
+        queued = state.get("queued_tracks", [])
+        if not isinstance(queued, list) or len(queued) < 3:
+            return
+        tracks = [item for item in queued if isinstance(item, Mapping)]
+        if len(tracks) != len(queued):
+            return
+        history = library.list_history(settings.history_context_limit)
+        feedback = library.list_feedback(100)
+        favorites = library.list_favorites()
+        preferences = library.list_preferences()
+        audio_features = library.list_audio_features()
+        ranked: list[tuple[int, float]] = []
+        reorderable: list[bool] = []
+        for index, item in enumerate(tracks):
+            title = str(item.get("title", ""))
+            artist = str(item.get("artist", ""))
+            genre = str(item.get("genre", ""))
+            source_id = item.get("source_id")
+            score, _ = score_track_candidate(
+                title=title,
+                artist=artist,
+                genre=genre,
+                track_key=music_track_key(
+                    source_id if isinstance(source_id, str) else None,
+                    title,
+                    artist,
+                ),
+                history=history,
+                feedback=feedback,
+                favorites=favorites,
+                preferences=preferences,
+                half_life_days=settings.affinity_half_life_days,
+                session_history_limit=settings.session_affinity_limit,
+                session_weight=settings.session_affinity_weight,
+                view_count=(
+                    item.get("view_count")
+                    if isinstance(item.get("view_count"), int)
+                    and not isinstance(item.get("view_count"), bool)
+                    else None
+                ),
+                audio_features=audio_features,
+            )
+            ranked.append((index, score))
+            reorderable.append(item.get("playback_origin") == "autoplay")
+        ordered_tail = ranked[1:]
+        segment_start = 0
+        while segment_start < len(ordered_tail):
+            if not reorderable[ordered_tail[segment_start][0]]:
+                segment_start += 1
+                continue
+            segment_end = segment_start + 1
+            while (
+                segment_end < len(ordered_tail)
+                and reorderable[ordered_tail[segment_end][0]]
+            ):
+                segment_end += 1
+            ordered_tail[segment_start:segment_end] = sorted(
+                ordered_tail[segment_start:segment_end],
+                key=lambda item: (-item[1], item[0]),
+            )
+            segment_start = segment_end
+        ordered_tail = [ranked[0]] + ordered_tail
+        positions = [item[0] for item in ranked]
+        try:
+            for target, (original_index, _) in enumerate(
+                ordered_tail,
+                start=0,
+            ):
+                source = positions.index(original_index)
+                if source != target:
+                    playback.move_queue_item(source, target)
+                    positions.insert(target, positions.pop(source))
+        except (RuntimeError, TimeoutError, ValueError) as error:
+            log_process(
+                "music",
+                f"No se pudo reordenar la cola según las preferencias: {error}",
+                status="ERROR",
+            )
+            self._notify(f"No pude actualizar el orden de la cola: {error}")
 
     def _maybe_prompt_for_feedback(
         self,
@@ -3676,242 +4817,3 @@ class ThaniaMusicController:
             callback = self._status_callback
         if callback is not None:
             callback(message)
-
-
-def _normalize_music_text(value: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", value.casefold())
-    return " ".join(
-        "".join(
-            character
-            for character in decomposed
-            if not unicodedata.combining(character)
-        ).split()
-    )
-
-
-def _find_music_profile(
-    profiles: list[MusicProfile],
-    requested_name: str,
-) -> MusicProfile | None:
-    normalized_name = " ".join(requested_name.casefold().split())
-    exact_matches = [
-        profile
-        for profile in profiles
-        if " ".join(profile.name.casefold().split()) == normalized_name
-    ]
-    if exact_matches:
-        return exact_matches[0]
-
-    def canonical_name(value: str) -> str:
-        normalized = " ".join(value.casefold().split())
-        if normalized.startswith("perfil "):
-            return normalized[7:].strip()
-        return normalized
-
-    requested_key = canonical_name(requested_name)
-    matches = [
-        profile
-        for profile in profiles
-        if canonical_name(profile.name) == requested_key
-    ]
-    if len(matches) > 1:
-        raise LookupError(
-            f"Hay varios perfiles que coinciden con «{requested_name.strip()}»."
-        )
-    return matches[0] if matches else None
-
-
-def _format_playlist_import_error(error: Exception) -> str:
-    detail = str(error).strip()
-    normalized_detail = detail.casefold()
-    if "playlist does not exist" in normalized_detail or (
-        "playlist not found" in normalized_detail
-    ):
-        return (
-            "YouTube no encuentra esa playlist. Revisa el enlace y confirma "
-            "que sea pública o no listada."
-        )
-    return detail or "Ocurrió un error inesperado."
-
-
-def _music_track_matches(
-    entity_type: str,
-    value: str,
-    track: Mapping[str, object],
-) -> bool:
-    field = {
-        "song": "title",
-        "artist": "artist",
-        "genre": "genre",
-    }.get(entity_type)
-    if field is None:
-        return False
-    target = _normalize_music_text(value)
-    candidate = _normalize_music_text(str(track.get(field, "")))
-    if entity_type == "song":
-        return target == candidate
-    return bool(target) and (
-        target == candidate or f" {target} " in f" {candidate} "
-    )
-
-
-def _format_history(history: list[PlaybackHistoryEntry]) -> str:
-    outcomes = {
-        "playing": "en reproducción",
-        "completed": "completada",
-        "skipped": "omitida",
-        "stopped": "detenida",
-        "error": "con error",
-    }
-    lines = []
-    for item in history:
-        artist = f" — {item.artist}" if item.artist else ""
-        outcome = outcomes.get(item.outcome, item.outcome)
-        played = format_duration(item.played_seconds)
-        lines.append(
-            f"- {item.title}{artist} ({outcome}; escuchada {played})"
-        )
-    return "Historial musical reciente:\n" + "\n".join(lines)
-
-
-def _format_music_preferences(preferences: list[MusicPreference]) -> str:
-    if not preferences:
-        return (
-            "¡Todavía estoy conociendo tus gustos! No hay preferencias "
-            "musicales guardadas en el perfil activo. ¿Qué artista o género "
-            "disfrutas más? Así puedo afinar mis recomendaciones."
-        )
-
-    category_labels = {
-        "artist": "artistas",
-        "genre": "géneros",
-        "style": "estilos",
-    }
-    grouped: dict[str, list[str]] = {}
-    for preference in preferences:
-        if preference.category not in category_labels:
-            raise ValueError(
-                f"Categoría musical no reconocida: {preference.category}"
-            )
-        grouped.setdefault(preference.category, []).append(preference.value)
-
-    categories = tuple(category_labels.items())
-    taste_details = [
-        f"{label} como {_join_naturally(grouped[category])}"
-        for category, label in categories
-        if grouped.get(category)
-    ]
-    response = (
-        "¡Claro! Por lo que tengo guardado, te gustan "
-        + taste_details[0]
-        + "."
-    )
-    for detail in taste_details[1:]:
-        response += f" También disfrutas de {detail}."
-
-    missing = [
-        label
-        for category, label in categories
-        if not grouped.get(category)
-    ]
-    if missing:
-        response += (
-            " Todavía no tengo datos sobre "
-            + " ni ".join(missing)
-            + ", así que no me los invento."
-        )
-
-    if grouped.get("artist"):
-        response += (
-            " ¿Qué te atrae más de esos artistas: sus letras, su voz o su estilo?"
-        )
-    else:
-        response += " ¿Qué artistas te gustaría añadir a tu perfil?"
-    return response
-
-
-def _join_naturally(values: list[str]) -> str:
-    if len(values) == 1:
-        return values[0]
-    if len(values) == 2:
-        return f"{values[0]} y {values[1]}"
-    return f"{', '.join(values[:-1])} y {values[-1]}"
-
-
-def _is_broad_music_query(source: str) -> bool:
-    normalized = source.casefold().strip()
-    if normalized in {
-        "musica",
-        "música",
-        "canciones",
-        "algo de musica",
-        "algo de música",
-        "algo que me guste",
-    }:
-        return True
-    genres = {
-        "rock",
-        "jazz",
-        "pop",
-        "metal",
-        "salsa",
-        "electrónica",
-        "electronica",
-        "lo-fi",
-        "lofi",
-        "instrumental",
-    }
-    return normalized in genres or any(
-        phrase in normalized
-        for phrase in (
-            "mix",
-            "playlist",
-            "lo-fi",
-            "lofi",
-            "instrumental",
-            "música para",
-            "musica para",
-            "canciones para",
-            "concentrar",
-            "estudiar",
-            "trabajar",
-            "relajar",
-            "relajante",
-            "dormir",
-            "fiesta",
-            "triste",
-            "feliz",
-            "alegre",
-            "energía",
-            "energia",
-            "motivación",
-            "motivacion",
-            "romántica",
-            "romantica",
-            "ambiente",
-        )
-    )
-
-
-def _is_media_url(source: str) -> bool:
-    host = source.partition("/")[0]
-    return "." in host and " " not in host
-
-
-def _validate_youtube_playlist_url(source: str) -> str:
-    if not isinstance(source, str) or not source.strip():
-        raise ValueError("El enlace de la playlist no puede estar vacío.")
-    target = source.strip().rstrip(".,!?")
-    parsed = urlsplit(target)
-    if (
-        parsed.scheme.casefold() not in ("http", "https")
-        or parsed.hostname is None
-        or parsed.hostname.casefold()
-        not in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com")
-        or parsed.path.rstrip("/") != "/playlist"
-        or not any(parse_qs(parsed.query).get("list", []))
-    ):
-        raise ValueError(
-            "Usa un enlace de playlist de YouTube con el parámetro «list»."
-        )
-    return target

@@ -23,6 +23,8 @@ class ModuleRequest:
     Attributes:
         action: Operación que el módulo debe realizar.
         payload: Datos de entrada definidos por el contrato de esa operación.
+            Core valida el mapa, pero no interpreta sus campos de dominio; cada
+            módulo los valida y administra.
     """
 
     action: str
@@ -39,7 +41,8 @@ class ModuleResponse:
     """Respuesta genérica devuelta por un módulo.
 
     Attributes:
-        payload: Datos de salida de la operación solicitada.
+        payload: Datos de salida de la operación solicitada. Core comprueba el
+            tipo de respuesta, pero no interpreta este contenido.
     """
 
     payload: Mapping[str, object] = field(default_factory=dict)

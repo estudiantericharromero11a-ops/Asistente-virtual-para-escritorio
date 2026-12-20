@@ -19,12 +19,18 @@ Cada módulo valida las acciones y los datos que acepta. El Core no normaliza
 las cadenas; los nombres son sensibles a mayúsculas. Se recomienda usar
 acciones en `snake_case`.
 
+Los campos de dominio permanecen dentro del módulo que los define. Por
+ejemplo, el módulo de música asigna el origen de cada reproducción y protege
+sus elementos manuales de la cola; Core no necesita conocer esos valores ni
+añadirlos al contrato compartido.
+
 ## `ModuleResponse`
 
 Respuesta inmutable cuyo `payload` es un `Mapping[str, object]` vacío por
 omisión. El payload se copia superficialmente y se expone como mapa de solo
 lectura. El Core exige que `handle` devuelva una instancia de
-`ModuleResponse`; no interpreta el contenido del payload.
+`ModuleResponse`; no interpreta el contenido del payload. El módulo destino
+define y valida los campos de dominio que contiene.
 
 ## `ModuleEvent`
 

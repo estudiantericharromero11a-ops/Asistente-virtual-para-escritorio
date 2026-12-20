@@ -73,6 +73,197 @@ class _GeometryWindow:
 
 
 class InterfaceSettingsTests(unittest.TestCase):
+    def test_active_conversation_stays_visible_and_selected_in_history(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.lista_conversaciones = lambda: [
+            {"id": "active", "title": "Chat actual"},
+            {"id": "older", "title": "Chat anterior"},
+        ]
+        ui._conversation_id = "active"
+        ui._conversation_ids = []
+        ui._conversation_titles = []
+        ui.lista_chats = Mock()
+
+        ui._refrescar_lista_conversaciones()
+
+        self.assertEqual(ui._conversation_ids, ["active", "older"])
+        ui.lista_chats.insert.assert_has_calls(
+            [
+                call(tk.END, "  Chat actual"),
+                call(tk.END, "  Chat anterior"),
+            ]
+        )
+        ui.lista_chats.selection_set.assert_called_once_with(0)
+        ui.lista_chats.see.assert_called_once_with(0)
+
+    def test_delete_uses_selected_chat_without_opening_it(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui._cerrando = False
+        ui._iniciando = False
+        ui.ocupado = False
+        ui.borrar_conversacion = Mock()
+        ui._conversation_id = "active"
+        ui._conversation_ids = ["older", "active"]
+        ui._conversation_titles = ["Chat anterior", "Chat activo"]
+        ui.lista_chats = Mock()
+        ui.lista_chats.curselection.return_value = (0,)
+        ui.root = Mock()
+        ui._actualizar_estado_botones = Mock()
+        worker = Mock()
+
+        with (
+            patch(
+                "modules.interface.chat_ui.messagebox.askyesno",
+                return_value=True,
+            ),
+            patch(
+                "modules.interface.chat_ui.threading.Thread",
+                return_value=worker,
+            ) as thread,
+        ):
+            ui.eliminar_conversacion()
+
+        thread.assert_called_once_with(
+            target=ui._borrar_conversacion_guardada,
+            args=("older",),
+            daemon=True,
+        )
+        worker.start.assert_called_once_with()
+
+    def test_delete_without_selection_targets_active_conversation(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui._cerrando = False
+        ui._iniciando = False
+        ui.ocupado = False
+        ui.borrar_conversacion = Mock()
+        ui._conversation_id = "active"
+        ui._conversation_ids = ["active"]
+        ui._conversation_titles = ["Chat activo"]
+        ui.lista_chats = Mock()
+        ui.lista_chats.curselection.return_value = ()
+        ui.root = Mock()
+        ui._actualizar_estado_botones = Mock()
+        worker = Mock()
+
+        with (
+            patch(
+                "modules.interface.chat_ui.messagebox.askyesno",
+                return_value=True,
+            ),
+            patch(
+                "modules.interface.chat_ui.threading.Thread",
+                return_value=worker,
+            ) as thread,
+        ):
+            ui.eliminar_conversacion()
+
+        thread.assert_called_once_with(
+            target=ui._borrar_conversacion_guardada,
+            args=("active",),
+            daemon=True,
+        )
+        worker.start.assert_called_once_with()
+
+    def test_restoring_chat_displays_turns_and_refreshes_other_chats(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.contenedor_mensajes = Mock()
+        ui.contenedor_mensajes.winfo_children.return_value = []
+        ui._mensajes = []
+        ui._mensajes_visuales = []
+        ui._notificaciones_pendientes = []
+        ui._etiqueta_respuesta = None
+        ui._texto_respuesta = ""
+        ui._agregar_mensaje = Mock()
+        ui._refrescar_lista_conversaciones = Mock()
+        ui._actualizar_estado_botones = Mock()
+        ui._desplazar_al_final = Mock()
+        ui.ocupado = True
+
+        ui._mostrar_conversacion(
+            {
+                "id": "chat-1",
+                "title": "Preparar entrevista",
+                "messages": [
+                    {"role": "user", "content": "Ayúdame a prepararme."},
+                    {"role": "assistant", "content": "¿Para qué puesto?"},
+                ],
+            }
+        )
+
+        self.assertEqual(ui._conversation_id, "chat-1")
+        self.assertFalse(ui.ocupado)
+        self.assertEqual(
+            ui._agregar_mensaje.call_args_list,
+            [
+                call("user", "Ayúdame a prepararme.", auto_scroll=False),
+                call("assistant", "¿Para qué puesto?", auto_scroll=False),
+            ],
+        )
+        ui._refrescar_lista_conversaciones.assert_called_once_with(
+            seleccionar_id="chat-1"
+        )
+
+    def test_music_tables_center_headings_and_cell_text(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        track_tree = Mock()
+        selection_tree = Mock()
+        dialog._frame = Mock(return_value=Mock())
+
+        with (
+            patch(
+                "modules.interface.music_settings_dialog.ttk.Treeview",
+                side_effect=(track_tree, selection_tree),
+            ),
+            patch("modules.interface.music_settings_dialog.ttk.Scrollbar"),
+        ):
+            dialog._build_track_tree(Mock(), height=6)
+            dialog._build_selection_tree(
+                Mock(),
+                (("title", "Canción", 300), ("artist", "Artista", 230)),
+            )
+
+        for tree in (track_tree, selection_tree):
+            with self.subTest(tree=tree):
+                self.assertTrue(
+                    all(
+                        call.kwargs["anchor"] == tk.CENTER
+                        for call in tree.heading.call_args_list
+                    )
+                )
+                self.assertTrue(
+                    all(
+                        call.kwargs["anchor"] == tk.CENTER
+                        for call in tree.column.call_args_list
+                    )
+                )
+
+    def test_music_playback_shortcuts_dispatch_expected_commands(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._last_playback_state = {"active": True, "paused": True}
+        dialog._send_command = Mock()
+
+        self.assertEqual(dialog._previous_from_keyboard(None), "break")
+        self.assertEqual(
+            dialog._toggle_playback_from_keyboard(None),
+            "break",
+        )
+        self.assertEqual(dialog._skip_from_keyboard(None), "break")
+        self.assertEqual(
+            [call.args[0] for call in dialog._send_command.call_args_list],
+            ["/previous", "/resume", "/skip"],
+        )
+
+    def test_music_playback_shortcut_does_not_toggle_when_idle(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._last_playback_state = {"active": False, "paused": False}
+        dialog._send_command = Mock()
+
+        self.assertEqual(
+            dialog._toggle_playback_from_keyboard(None),
+            "break",
+        )
+        dialog._send_command.assert_not_called()
+
     def test_music_settings_queue_includes_current_track_and_upcoming_tracks(self) -> None:
         tree = Mock()
         tree.selection.return_value = []
@@ -95,7 +286,28 @@ class InterfaceSettingsTests(unittest.TestCase):
         )
         self.assertEqual(
             tree.insert.call_args_list[0].kwargs["values"],
-            ("▶ Actual", "Artista", "Pop"),
+            ("▶ Actual", "Artista", "Pop", "Desconocido"),
+        )
+        self.assertEqual(
+            tree.insert.call_args_list[1].kwargs["values"],
+            ("Siguiente", "Otro", "No disponible", "Desconocido"),
+        )
+
+    def test_missing_current_genre_is_displayed_as_unavailable(self) -> None:
+        tree = Mock()
+        tree.selection.return_value = []
+        tree.get_children.return_value = []
+
+        MusicSettingsDialog._populate_track_tree(
+            tree,
+            [],
+            "queue",
+            current_track={"title": "Actual", "artist": "Artista"},
+        )
+
+        self.assertEqual(
+            tree.insert.call_args_list[0].kwargs["values"],
+            ("▶ Actual", "Artista", "No disponible", "Desconocido"),
         )
 
     def test_music_settings_state_adds_now_playing_to_activity_once(self) -> None:
@@ -177,13 +389,17 @@ class InterfaceSettingsTests(unittest.TestCase):
             "modules.interface.music_settings_dialog.ttk.Style",
             return_value=style,
         ):
+            for colors in PALETTES.values():
+                dialog.apply_theme(colors)
+                style.map.assert_any_call(
+                    "Music.TNotebook.Tab",
+                    background=[("selected", colors["surface_alt"])],
+                    foreground=[("selected", colors["text"])],
+                )
+                style.theme_use.assert_called_with("clam")
+
             dialog.apply_theme(DEFAULT_COLORS)
 
-        style.map.assert_any_call(
-            "Music.TNotebook.Tab",
-            background=[("selected", DEFAULT_COLORS["surface_alt"])],
-            foreground=[("selected", DEFAULT_COLORS["text"])],
-        )
         entry_options = entry.configure.call_args.kwargs
         self.assertEqual(entry_options["bg"], DEFAULT_COLORS["surface_alt"])
         self.assertEqual(
@@ -250,7 +466,11 @@ class InterfaceSettingsTests(unittest.TestCase):
 
     def test_music_queue_and_session_tabs_are_scrollable(self) -> None:
         dialog = object.__new__(MusicSettingsDialog)
-        dialog._tab = Mock(return_value=Mock())
+        notebook_page = Mock()
+        scroll_canvas = Mock(master=notebook_page)
+        queue_content = Mock(master=scroll_canvas)
+        dialog._tab = Mock(return_value=queue_content)
+        dialog.notebook = Mock()
         dialog._section = Mock(return_value=Mock())
         dialog._frame = Mock(return_value=Mock())
         dialog._label = Mock(return_value=Mock())
@@ -267,6 +487,11 @@ class InterfaceSettingsTests(unittest.TestCase):
             dialog._tab.call_args,
             call("Cola e historial", scrollable=True),
         )
+        self.assertIs(dialog._queue_tab, notebook_page)
+        dialog.refresh_state = Mock()
+        dialog.show_queue()
+        dialog.notebook.select.assert_called_once_with(notebook_page)
+        dialog.refresh_state.assert_called_once_with()
 
         dialog._tab.reset_mock()
         dialog._build_session_tab()
@@ -379,6 +604,82 @@ class InterfaceSettingsTests(unittest.TestCase):
         dialog._send_command.assert_called_once_with(
             "/playlist remove Favoritas -- Canción"
         )
+
+    def test_music_settings_delete_requires_confirmation_for_selected_playlist(
+        self,
+    ) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._playlists_tree = Mock()
+        dialog._playlists_tree.selection.return_value = ["playlist-0"]
+        dialog._playlists_tree.item.return_value = ("Música", "29")
+        dialog.window = Mock()
+        dialog._send_command = Mock()
+        dialog._append_output = Mock()
+
+        with patch(
+            "modules.interface.music_settings_dialog.messagebox.askyesno",
+            return_value=True,
+        ) as confirm:
+            dialog._delete_selected_playlist()
+
+        confirm.assert_called_once()
+        self.assertIn("Música", confirm.call_args.args[1])
+        self.assertIn("29 canciones", confirm.call_args.args[1])
+        dialog._send_command.assert_called_once_with(
+            "/playlist delete Música",
+            result_title="Eliminar playlist local",
+        )
+
+    def test_music_settings_delete_cancel_keeps_selected_playlist(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._playlists_tree = Mock()
+        dialog._playlists_tree.selection.return_value = ["playlist-0"]
+        dialog._playlists_tree.item.return_value = ("Música", "29")
+        dialog.window = Mock()
+        dialog._send_command = Mock()
+        dialog._append_output = Mock()
+
+        with patch(
+            "modules.interface.music_settings_dialog.messagebox.askyesno",
+            return_value=False,
+        ):
+            dialog._delete_selected_playlist()
+
+        dialog._send_command.assert_not_called()
+
+    def test_music_settings_rename_uses_selected_playlist_and_new_name(self) -> None:
+        dialog = object.__new__(MusicSettingsDialog)
+        dialog._playlists_tree = Mock()
+        dialog._playlists_tree.selection.return_value = []
+        dialog._selected_playlist = "Música"
+        dialog._playlist_entry = Mock()
+        dialog._playlist_entry.get.return_value = "Música Favorita"
+        dialog._send_command = Mock()
+        dialog._append_output = Mock()
+
+        dialog._rename_selected_playlist()
+
+        dialog._send_command.assert_called_once_with(
+            "/playlist rename Música -- Música Favorita",
+            result_title="Cambiar nombre de playlist",
+        )
+
+    def test_music_settings_preserve_playlist_selection_when_refreshing(self) -> None:
+        tree = Mock()
+        tree.selection.return_value = ["playlist-0"]
+        tree.get_children.return_value = ["playlist-0"]
+        tree.item.return_value = ("Música", "29")
+        tree.insert.return_value = "playlist-0"
+
+        MusicSettingsDialog._populate_selection_tree(
+            tree,
+            [{"name": "Música", "count": 29}],
+            "playlist",
+            ("name", "count"),
+        )
+
+        tree.selection_set.assert_called_once_with("playlist-0")
+        tree.focus.assert_called_once_with("playlist-0")
 
     def test_music_settings_selecting_playlist_loads_its_song_list(self) -> None:
         dialog = object.__new__(MusicSettingsDialog)
@@ -1569,6 +1870,64 @@ class InterfaceSettingsTests(unittest.TestCase):
             ui.tema.colors["surface_alt"],
         )
 
+    def test_chat_scroll_waits_for_layout_and_coalesces_pending_updates(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.root = Mock()
+        ui.canvas = Mock()
+        ui._desplazamiento_pendiente = None
+        ui.canvas.bbox.return_value = (0, 0, 500, 1200)
+        scheduled = []
+        ui.root.after.side_effect = (
+            lambda delay, callback: scheduled.append((delay, callback))
+            or "after-id"
+        )
+
+        ui._desplazar_al_final()
+        ui._desplazar_al_final()
+
+        ui.root.after.assert_called_once()
+        self.assertEqual(scheduled[0][0], 10)
+        scheduled[0][1]()
+        self.assertIsNone(ui._desplazamiento_pendiente)
+        ui.canvas.configure.assert_called_once_with(
+            scrollregion=(0, 0, 500, 1200)
+        )
+        ui.canvas.yview_moveto.assert_called_once_with(1.0)
+
+    def test_theme_recolors_messages_created_with_the_active_palette(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui._registrar_fuente = Mock()
+        for palette_name, colors in PALETTES.items():
+            with self.subTest(palette=palette_name):
+                preferences = default_settings()
+                preferences["palette"] = palette_name
+                preferences["colors"] = dict(colors)
+                ui.tema = Theme(preferences)
+                ui._estilos_color = {}
+                message = Mock()
+                message.cget.side_effect = lambda option, color=colors[
+                    "background"
+                ]: color if option == "bg" else ""
+                message.winfo_children.return_value = []
+
+                ui._registrar_arbol_tema(message)
+                self.assertEqual(
+                    ui._estilos_color[message],
+                    {"bg": "background"},
+                )
+                target_palette = (
+                    "Oscura" if palette_name == "Cielo" else "Cielo"
+                )
+                target_preferences = default_settings()
+                target_preferences["palette"] = target_palette
+                target_preferences["colors"] = dict(PALETTES[target_palette])
+                ui.tema = Theme(target_preferences)
+                ui._aplicar_estilos_color()
+
+                message.configure.assert_called_once_with(
+                    bg=ui.tema.colors["background"]
+                )
+
     def test_sending_message_obeys_scroll_preferences(self) -> None:
         ui = object.__new__(ChatUI)
         ui._cerrando = False
@@ -1584,7 +1943,6 @@ class InterfaceSettingsTests(unittest.TestCase):
         ui._generacion_cancelada = False
         ui._actualizar_estado_botones = Mock()
         ui._agregar_mensaje = Mock()
-        ui._actualizar_titulo_chat = Mock()
 
         with (
             patch("modules.interface.chat_ui.threading.Thread") as thread,
@@ -1753,6 +2111,22 @@ class InterfaceSettingsTests(unittest.TestCase):
             ["Reproduciendo: Canción"],
         )
 
+    def test_music_resolution_errors_are_visible_in_chat(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.cola = queue.Queue()
+        ui.root = Mock()
+        ui.ocupado = False
+        ui._agregar_mensaje = Mock()
+        message = (
+            "No pude encontrar «Ofelia de Taylor Sweet»: "
+            "los resultados no coinciden."
+        )
+
+        ui.mostrar_estado_musica(message)
+        ui.revisar_cola()
+
+        ui._agregar_mensaje.assert_called_once_with("assistant", message)
+
     def test_reopening_settings_windows_brings_them_to_front(self) -> None:
         for attribute, method in (
             ("_dialogo_modelos", "mostrar_ajustes_modelos"),
@@ -1771,6 +2145,21 @@ class InterfaceSettingsTests(unittest.TestCase):
 
                 window.lift.assert_called_once_with()
                 window.focus_force.assert_called_once_with()
+
+    def test_interface_settings_hide_music_controls(self) -> None:
+        chat_ui_source = (
+            Path(__file__).parents[1] / "modules" / "interface" / "chat_ui.py"
+        ).read_text(encoding="utf-8")
+
+        for hidden_marker in (
+            "bloque_musica",
+            'text="Música"',
+            "Abrir configuración de música",
+            "Esquinas del reproductor",
+            "Mantener el reproductor sobre otras ventanas",
+        ):
+            with self.subTest(marker=hidden_marker):
+                self.assertNotIn(hidden_marker, chat_ui_source)
 
     def test_music_control_button_uses_the_chat_router(self) -> None:
         ui = object.__new__(ChatUI)
@@ -2026,7 +2415,59 @@ class InterfaceSettingsTests(unittest.TestCase):
         ui._dialogo_musica.hide.assert_called_once_with()
         ui._dialogo_musica.close.assert_not_called()
         ui.mostrar_notificacion.assert_called_once()
-        self.assertFalse(ui._manejar_comando_reproductor("/player show"))
+        self.assertFalse(ui._manejar_comando_reproductor("/player unknown"))
+
+    def test_player_open_command_shows_existing_dialog_without_toggling(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui._dialogo_musica = Mock()
+        ui._dialogo_musica.window.winfo_exists.return_value = True
+
+        self.assertTrue(
+            ui._manejar_comando_reproductor("abree el reproducto de muisca")
+        )
+
+        ui._dialogo_musica.show.assert_called_once_with()
+        ui._dialogo_musica.window.lift.assert_called_once_with()
+        ui._dialogo_musica.toggle_visibility.assert_not_called()
+
+    def test_player_open_request_is_queued_for_tk_thread(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.cola = Mock()
+
+        ui.solicitar_mostrar_reproductor_musica()
+
+        ui.cola.put.assert_called_once_with(("open_music_player", None))
+
+    def test_player_hide_request_is_queued_for_tk_thread(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.cola = Mock()
+
+        ui.solicitar_ocultar_reproductor_musica()
+
+        ui.cola.put.assert_called_once_with(("hide_music_player", None))
+
+    def test_player_close_command_hides_without_stopping_playback(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui._dialogo_musica = Mock()
+        ui._dialogo_musica.window.winfo_exists.return_value = True
+        ui.mostrar_notificacion = Mock()
+
+        self.assertTrue(
+            ui._manejar_comando_reproductor("ciera el reproducto de muisca")
+        )
+
+        ui._dialogo_musica.hide.assert_called_once_with()
+        ui._dialogo_musica.close.assert_not_called()
+        ui.mostrar_notificacion.assert_called_once()
+
+    def test_player_show_command_creates_dialog_when_not_open(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui._dialogo_musica = None
+        ui.mostrar_reproductor_musica = Mock()
+
+        self.assertTrue(ui._manejar_comando_reproductor("/player show"))
+
+        ui.mostrar_reproductor_musica.assert_called_once_with()
 
     def test_player_hide_command_does_not_start_ai_generation(self) -> None:
         ui = object.__new__(ChatUI)

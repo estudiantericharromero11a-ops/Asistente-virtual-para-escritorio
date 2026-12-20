@@ -24,6 +24,9 @@ Los tokens, paletas y reglas de contraste se centralizan en
   con la rueda. El panel de Ajustes de interfaz apila sus secciones al
   estrecharse y permite recorrer verticalmente su contenido en ventanas de al
   menos 720 × 500.
+- Ver todas las conversaciones guardadas en una lista lateral con selección
+  visible y desplazamiento. Un clic selecciona; doble clic o Enter abre el
+  chat. **Eliminar chat seleccionado** elimina el elemento elegido.
 - Abrir el chat inicialmente en 900 × 560 píxeles. El tamaño y la posición se
   recuerdan por separado para el chat, Ajustes de interfaz, Ajustes de música,
   Modelos de IA, el reproductor flotante y los resultados de música. Redimensiona

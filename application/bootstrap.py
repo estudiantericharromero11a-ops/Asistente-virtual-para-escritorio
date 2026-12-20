@@ -14,6 +14,7 @@ from core.contracts import ModuleRequest, ModuleResponse
 from core.core import Core
 from core.process_log import log_process, print_banner, print_stage
 from modules.interface.chat_ui import ChatUI
+from modules.IA_module.conversation_store import ConversationStore
 from modules.model_settings import load_model_preferences
 
 IDLE_TIMEOUT_SECONDS = 120
@@ -35,7 +36,8 @@ def main() -> None:
     ollama_process: Popen | None = None
     ollama_startup_thread: Thread | None = None
     chat_ui_ref: dict[str, ChatUI | None] = {"value": None}
-    router = ChatRouter(core)
+    conversation_store = ConversationStore()
+    router = ChatRouter(core, conversation_store)
 
     def music_status(message: str) -> None:
         chat_ui = chat_ui_ref["value"]
@@ -47,6 +49,7 @@ def main() -> None:
         model_preferences,
         music_status_callback=music_status,
         music_preferences_provider=router.music_preferences,
+        conversation_store=conversation_store,
     )
 
     def detener_generacion() -> ModuleResponse:
@@ -102,7 +105,18 @@ def main() -> None:
         )
         chat_ui = chat_ui_ref["value"]
         if chat_ui is not None:
-            chat_ui.completar_inicio(WELCOME_MESSAGE)
+            try:
+                state = router.conversacion_actual()
+                state["welcome"] = WELCOME_MESSAGE
+                chat_ui.completar_inicio(state)
+            except Exception as error:
+                log_process(
+                    "application",
+                    f"No se pudo restaurar la conversación: "
+                    f"{type(error).__name__}: {error}",
+                    status="ERROR",
+                )
+                chat_ui.reportar_error_inicio(str(error))
 
     try:
         core.start()
@@ -115,6 +129,10 @@ def main() -> None:
             titulo="Thania",
             mensaje_inicial="Preparando Ollama para esta sesión...",
             nueva_conversacion=router.nueva_conversacion,
+            lista_conversaciones=router.conversaciones_guardadas,
+            abrir_conversacion=router.abrir_conversacion,
+            borrar_conversacion=router.borrar_conversacion,
+            enviar_comando_musica=router.enviar_comando_musica,
             detener_generacion=detener_generacion,
             model_preferences=model_preferences,
             inicializando=True,
@@ -128,6 +146,12 @@ def main() -> None:
         chat_ui_ref["value"] = chat_ui
         router.set_music_queue_requested_callback(
             chat_ui.solicitar_mostrar_cola_musica
+        )
+        router.set_music_player_requested_callback(
+            chat_ui.solicitar_mostrar_reproductor_musica
+        )
+        router.set_music_player_hidden_callback(
+            chat_ui.solicitar_ocultar_reproductor_musica
         )
         print_stage(3, 3, "THANIA está lista")
         log_process(
@@ -154,10 +178,13 @@ def main() -> None:
         try:
             core.stop()
         finally:
-            if ollama_process is not None:
-                from modules.IA_module.ollama_server import detener_ollama
+            try:
+                if ollama_process is not None:
+                    from modules.IA_module.ollama_server import detener_ollama
 
-                detener_ollama(ollama_process)
+                    detener_ollama(ollama_process)
+            finally:
+                conversation_store.close()
         print_banner("THANIA | SESIÓN FINALIZADA")
 
 

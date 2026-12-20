@@ -2,30 +2,37 @@
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
+from difflib import SequenceMatcher
 from typing import Literal
 
+from .catalog import MUSIC_COMMAND_CATALOG
 from .models import MusicCommand, MusicTasteAdjustment
 
 _PLAY_ARTIST = re.compile(
-    r"^(?:pon(?:me)?|reproduce|coloca|quiero escuchar|toca)\s+"
+    r"^(?:pon(?:me)?|reproduce(?:me)?|coloca(?:me)?|col[oó]came|"
+    r"quiero escuchar|toca)\s+"
     r"(?:m[uú]sica|canciones|temas)\s+(?:de|del)\s+(.+?)\s*[.!?]*$",
     re.IGNORECASE,
 )
 _PLAY_EXPLICIT_ARTIST = re.compile(
-    r"^(?:pon(?:me)?|reproduce|coloca|quiero escuchar|toca|dale play a)\s+"
+    r"^(?:pon(?:me)?|reproduce(?:me)?|coloca(?:me)?|col[oó]came|"
+    r"quiero escuchar|toca|dale play a)\s+"
     r".*?\b(?:al|del|de la)\s+artista\s+(.+?)\s*[.!?]*$",
     re.IGNORECASE,
 )
 _PLAY_SIMILAR_ARTIST = re.compile(
-    r"^(?:pon(?:me)?|reproduce|coloca|quiero escuchar|toca)\s+"
+    r"^(?:pon(?:me)?|reproduce(?:me)?|coloca(?:me)?|col[oó]came|"
+    r"quiero escuchar|toca)\s+"
     r"(?:m[uú]sica\s+)?parecida\s+(?:a|al)\s+artista\s+(.+?)\s*[.!?]*$",
     re.IGNORECASE,
 )
 _PLAY_PLAYLIST = re.compile(
-    r"^(?:pon|ponme|reproduce|coloca|toca)\s+(?:mi\s+)?"
-    r"playlist\s+(.+?)\s*(?:en\s+(?:modo\s+)?aleatorio)?\s*[.!?]*$",
+    r"^(?:pon|ponme|reproduce|coloca|toca)\s+"
+    r"(?:(?:mi|la)\s+)?playlists?\s+(.+?)"
+    r"\s*(?:en\s+(?:modo\s+)?aleatorio)?\s*[.!?]*$",
     re.IGNORECASE,
 )
 _IMPORT_YOUTUBE_PLAYLIST = re.compile(
@@ -60,17 +67,37 @@ _ADD_PLAYLIST = re.compile(
     r"(?:mi\s+)?playlist\s+(.+?)\s*[.!?]*$",
     re.IGNORECASE,
 )
+_ADD_PLAYLIST_INCOMPLETE = re.compile(
+    r"^(?:agrega|añade|anade|mete)\s+"
+    r"(?:(?:m[uú]sica|canci[oó]n|canciones|tema|temas)\s+)?"
+    r"(?:a|en)\s+(?:(?:la|mi)\s+)?playlist"
+    r"(?:\s+(.+?))?\s*[.!?]*$",
+    re.IGNORECASE,
+)
 _REMOVE_PLAYLIST = re.compile(
     r"^(?:quita|elimina|borra|saca)\s+(.+?)\s+de\s+"
     r"(?:mi\s+)?playlist\s+(.+?)\s*[.!?]*$",
     re.IGNORECASE,
 )
+_LIST_PLAYLIST_CONTENTS = re.compile(
+    r"^(?:muestra|mu[eé]strame|lista|ens[eé]ñame|ver)\s+"
+    r"(?:"
+    r"(?:la\s+)?playlist\s+de\s+canciones|"
+    r"(?:la\s+)?playlist|"
+    r"(?:la\s+)?lista\s+de\s+canciones\s+(?:de|en)\s+(?:la\s+)?playlist|"
+    r"(?:las?\s+)?canciones\s+(?:de|en)\s+(?:la\s+)?playlist"
+    r")"
+    r"(?:\s+(?:(?:llamada|que\s+se\s+llama)\s+)?(.+?))?\s*[.!?]*$",
+    re.IGNORECASE,
+)
 _LIST_PLAYLISTS = re.compile(
-    r"^(?:muestra|lista|ens[eé]ñame|ver)\s+(?:mis\s+)?playlists?\s*[.!?]*$",
+    r"^(?:muestra|mu[eé]strame|lista|ens[eé]ñame|ver)\s+"
+    r"(?:(?:mis|las)\s+)?playlists?\s*[.!?]*$",
     re.IGNORECASE,
 )
 _GENERIC_PLAY = re.compile(
-    r"^(?:pon(?:me)?|reproduce|coloca|toca|activa|busca(?:r)?|buscame)\s+"
+    r"^(?:pon(?:me)?|reproduce(?:me)?|coloca(?:me)?|col[oó]came|"
+    r"toca|activa|busca(?:r)?|buscame)\s+"
     r"(?:(?:la|una)\s+)?(?:canci[oó]n(?:es)?|tema(?:s)?|m[uú]sica)\b"
     r"(?:\s+(?:llamada|del|de\b|que dice)\s*)?(.+?)?\s*[.!?]*$",
     re.IGNORECASE,
@@ -80,12 +107,42 @@ _LISTEN = re.compile(
     re.IGNORECASE,
 )
 _PLAY_QUERY = re.compile(
-    r"^(?:pon(?:me)?|reproduce|coloca|toca|activa|play|"
+    r"^(?:pon(?:me)?|reproduce(?:me)?|coloca(?:me)?|col[oó]came|"
+    r"toca|activa|play|"
     r"busca(?:r)?|buscame)\s+(.+?)\s*[.!?]*$",
     re.IGNORECASE,
 )
+_MUSIC_SETTINGS_REQUEST = re.compile(
+    r"\b(?:"
+    r"ajustes?\s+de\s+musica|"
+    r"(?:valor(?:es)?|variedad)\s+de\s+(?:la\s+)?mezcla|"
+    r"(?:proporcion|cantidad)\s+de\s+canciones\s+nuevas|"
+    r"duracion\s+de\s+la\s+sesion|"
+    r"valores\s+de\s+sesion|"
+    r"(?:configura|cambia|pon|limita)\s+(?:la\s+)?sesion"
+    r"(?:\s+(?:a|en|por|durante)\s+\d+|\s+en\s+modo\s+infinito)?|"
+    r"(?:pon|configura|cambia)\s+(?:la\s+)?mezcla\s+(?:en|a)\s+\d+|"
+    r"mezcla\s+\d+\s*/\s*\d+|"
+    r"(?:aumenta|sube|baja|reduce|cambia|restablece|activa|desactiva|"
+    r"configura)\s+(?:la\s+)?mezcla(?:\s+(?:en\s+\d+\s+puntos?|"
+    r"al\s+maximo|automatica))?|"
+    r"(?:donde|puedo)\s+cambi(?:ar|o)\s+(?:la\s+)?mezcla"
+    r")\b",
+    re.IGNORECASE,
+)
+_SHOW_PLAYER = re.compile(
+    r"^(?:abre|abrir|muestra|mostrar|ensename)\s+"
+    r"(?:el\s+)?reproductor(?:\s+de)?(?:\s+musica)?\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_HIDE_PLAYER = re.compile(
+    r"^(?:cierra|cerrar|oculta|ocultar|esconde|esconder)\s+"
+    r"(?:el\s+)?reproductor(?:\s+de)?(?:\s+musica)?\s*[.!?]*$",
+    re.IGNORECASE,
+)
 _UNSPECIFIED_PLAY = re.compile(
-    r"^(?:pon(?:me)?|reproduce|coloca|toca|activa|play|"
+    r"^(?:pon(?:me)?|reproduce(?:me)?|coloca(?:me)?|col[oó]came|"
+    r"toca|activa|play|"
     r"busca(?:r)?|buscame)\s*[.!?]*$",
     re.IGNORECASE,
 )
@@ -132,10 +189,14 @@ _PROFILE_USE = re.compile(
     re.IGNORECASE,
 )
 _PERSONALIZED_PLAY = re.compile(
-    r"^(?:pon(?:me)?|reproduce|coloca|toca|activa|dale play a|"
+    r"^(?:pon(?:me)?|reproduce(?:me)?|coloca(?:me)?|col[oó]came|"
+    r"toca|activa|dale play a|"
     r"quiero escuchar|sorpr[eé]ndeme con)\s+"
     r"(?:(?:la|una)\s+)?(?:mi\s+)?"
-    r"(?:m[uú]sica(?:\s+favorita)?|canci[oó]n|"
+    r"(?:m[uú]sica(?:\s+(?:favorita|que\s+me\s+gust[ae]|"
+    r"seg[uú]n\s+mis\s+(?:gustos|preferencias)|"
+    r"de\s+acuerdo\s+con\s+mis\s+(?:gustos|preferencias)|"
+    r"que\s+vaya\s+con\s+mis\s+(?:gustos|preferencias)))?|canci[oó]n|"
     r"algo(?:\s+de)?\s+m[uú]sica|algo\s+que\s+me\s+guste|"
     r"algo\s+bueno|lo\s+que\s+sea|cualquier\s+cosa|"
     r"m[uú]sica\s+(?:aleatoria|al\s+azar)|"
@@ -144,7 +205,8 @@ _PERSONALIZED_PLAY = re.compile(
     re.IGNORECASE,
 )
 _PERSONALIZED_SHORTCUT = re.compile(
-    r"^(?:pon(?:me)?|reproduce|coloca|toca|activa|dale play a)\s+"
+    r"^(?:pon(?:me)?|reproduce(?:me)?|coloca(?:me)?|col[oó]came|"
+    r"toca|activa|dale play a)\s+"
     r"(?:mi\s+)?(?:m[uú]sica|algo|lo\s+que\s+sea)"
     r"(?:\s+(?:favorita|que\s+me\s+guste|bueno|de\s+m[uú]sica))?"
     r"\s*[.!?]*$",
@@ -169,6 +231,186 @@ _NON_ARTIST_SOURCES = {
     "los 2000",
     "rock en espanol",
 }
+_MUSIC_COMMAND_CUES = frozenset(
+    {
+        "abrir",
+        "abre",
+        "agrega",
+        "anade",
+        "anadir",
+        "anterior",
+        "artista",
+        "artistas",
+        "bloquea",
+        "bloquear",
+        "bloqueos",
+        "cancion",
+        "canciones",
+        "cola",
+        "cierra",
+        "deten",
+        "detener",
+        "esconde",
+        "favorita",
+        "favoritas",
+        "favorito",
+        "favoritos",
+        "historial",
+        "lista",
+        "mezcla",
+        "muestra",
+        "muestrame",
+        "musica",
+        "oculta",
+        "pausa",
+        "pausar",
+        "perfil",
+        "perfiles",
+        "pon",
+        "ponme",
+        "playlist",
+        "playlists",
+        "preferencia",
+        "preferencias",
+        "recomendacion",
+        "recomendaciones",
+        "recomienda",
+        "reproduce",
+        "reproducir",
+        "reproductor",
+        "reanuda",
+        "reanudar",
+        "ensename",
+        "mostrar",
+        "repite",
+        "repetir",
+        "sesion",
+        "siguiente",
+        "silencia",
+        "shuffle",
+        "stop",
+        "tema",
+        "temas",
+        "toca",
+        "volumen",
+    }
+)
+_MUSIC_ACTION_CUES = frozenset(
+    {
+        "abrir",
+        "abre",
+        "agrega",
+        "anade",
+        "anadir",
+        "bloquea",
+        "bloquear",
+        "cierra",
+        "deten",
+        "detener",
+        "esconde",
+        "lista",
+        "mezcla",
+        "muestra",
+        "muestrame",
+        "oculta",
+        "ensename",
+        "mostrar",
+        "pausa",
+        "pausar",
+        "pon",
+        "ponme",
+        "recomienda",
+        "reproduce",
+        "reproducir",
+        "reanuda",
+        "reanudar",
+        "repite",
+        "repetir",
+        "silencia",
+        "siguiente",
+        "toca",
+        "volumen",
+    }
+)
+_MUSIC_QUERY_CUES = frozenset(
+    {
+        "bloqueos",
+        "cola",
+        "favorita",
+        "favoritas",
+        "favorito",
+        "favoritos",
+        "historial",
+        "perfil",
+        "perfiles",
+        "playlist",
+        "playlists",
+        "preferencia",
+        "preferencias",
+        "recomendacion",
+        "recomendaciones",
+        "sesion",
+    }
+)
+_MUSIC_COMMAND_FORMAT = {
+    "type": "object",
+    "properties": {
+        "command": {"type": "string"},
+    },
+    "required": ["command"],
+    "additionalProperties": False,
+}
+_MUSIC_COMMAND_CATALOG = MUSIC_COMMAND_CATALOG
+_MUSIC_COMMAND_INSTRUCTIONS = (
+    "Interpreta una orden directa sobre música en español y tradúcela a una "
+    "sola línea que sea un comando slash válido de THANIA. Acepta paráfrasis, "
+    "errores de ortografía y palabras sin tilde; corrige el verbo o término "
+    "de la orden y errores evidentes en títulos o artistas cuando la corrección "
+    "sea inequívoca. Conserva exactamente nombres de perfiles, playlists y "
+    "URLs; nunca inventes ni completes nombres. "
+    "Si el texto es conversación, una pregunta sobre cómo usar THANIA, o no "
+    "expresa una acción musical clara, devuelve command vacío. No elijas "
+    "borrar perfiles, quitar elementos, bloquear preferencias ni vaciar colas "
+    "si eso no se pide explícitamente.\n"
+    "Comandos disponibles:\n"
+    + _MUSIC_COMMAND_CATALOG
+    + "\n"
+    "Una petición genérica de música se expresa como /play música. "
+    "Ejemplos: «muestrame mis favorittos» -> /favorites; "
+    "«reprodusir [título]» -> /play [título]; "
+    "«no me recomiendes música» -> /music recommendations off; "
+    "«abre el reproductor» -> /player show; "
+    "«cierra el reproductor» -> /player hide. Devuelve únicamente JSON "
+    "según el esquema."
+)
+_COMPOUND_MUSIC_SEPARATOR = re.compile(
+    r"\s+(?:y(?:\s+(?:luego|despu[eé]s|tambi[eé]n|adem[aá]s))?|"
+    r"luego|despu[eé]s|tambi[eé]n|adem[aá]s)\s+|[,;]\s*",
+    re.IGNORECASE,
+)
+_COMPOUND_MUSIC_CUES = frozenset(
+    {
+        "activa",
+        "aumenta",
+        "baja",
+        "bloquea",
+        "borra",
+        "cambia",
+        "crea",
+        "desactiva",
+        "desbloquea",
+        "elimina",
+        "elige",
+        "gusta",
+        "guarda",
+        "marca",
+        "quita",
+        "reduce",
+        "selecciona",
+        "sube",
+        "usa",
+    }
+)
 _ASSISTANT_PREFIX = re.compile(
     r"^(?:oye\s+)?thania(?:[,;:]\s*|\s+)",
     re.IGNORECASE,
@@ -218,7 +460,7 @@ _PAUSE = re.compile(
 )
 _RESUME = re.compile(
     r"^(?:reanuda(?: la m[uú]sica)?|contin[uú]a(?: la m[uú]sica)?|"
-    r"sigue reproduciendo(?: la m[uú]sica)?)\s*[.!?]*$",
+    r"sigue reproduciendo(?:\s+(?:la\s+)?m[uú]sica)?)\s*[.!?]*$",
     re.IGNORECASE,
 )
 _STOP = re.compile(
@@ -264,7 +506,11 @@ _MUTE = re.compile(
     re.IGNORECASE,
 )
 _FAVORITE_CURRENT = re.compile(
-    r"^(?:me gusta esta canci[oó]n|marca esta canci[oó]n como favorita|"
+    r"^(?:me gust(?:a|o|aba)(?:\s+mucho)?\s+"
+    r"(?:(?:esta|la)\s+)?canci[oó]n"
+    r"(?:\s+que\s+esta\s+sonando)?|"
+    r"me encant(?:a|o|aba)\s+(?:(?:esta|la)\s+)?canci[oó]n|"
+    r"marca esta canci[oó]n como favorita|"
     r"agrega esta canci[oó]n a favoritos)\s*[.!?]*$",
     re.IGNORECASE,
 )
@@ -280,6 +526,17 @@ _LIST_HISTORY = re.compile(
     r"(?:\s+(\d+))?\s*[.!?]*$",
     re.IGNORECASE,
 )
+_CLEAR_HISTORY = re.compile(
+    r"^(?:borra|limpia|elimina)\s+(?:(?:el|mi)\s+)?historial"
+    r"(?:\s+(?:de\s+)?(?:m[uú]sica|canciones|reproducciones))?"
+    r"\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_LISTENING_METRICS = re.compile(
+    r"^(?:muestra(?:me)?|dime|consulta|ver)\s+(?:las\s+)?"
+    r"m[eé]tricas(?:\s+(?:de\s+)?(?:escucha|m[uú]sica))?\s*[.!?]*$",
+    re.IGNORECASE,
+)
 _REMOVE_FAVORITE = re.compile(
     r"^(?:quita|elimina|borra)\s+(.+?)\s+de\s+(?:mis\s+)?favoritos?\s*[.!?]*$",
     re.IGNORECASE,
@@ -287,6 +544,25 @@ _REMOVE_FAVORITE = re.compile(
 _RECOMMEND = re.compile(
     r"^(?:(?:recomiendame|sugiereme)\s+(?:musica|canciones|algo)|"
     r"que me recomiendas escuchar|que deberia escuchar)\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_RECOMMENDATIONS_DISABLED = re.compile(
+    r"^(?:por favor\s+)?(?:ya\s+)?(?:no\s+(?:me\s+)?recomiendes\s+"
+    r"(?:(?:m[aá]s|ning[uú]n[oa]?|cualquier)\s+)?"
+    r"(?:m[uú]sica|canciones?|artistas?|cantantes?|"
+    r"g[eé]neros?|nada)|"
+    r"no\s+quiero\s+(?:recomendaciones?\s+de|"
+    r"que\s+me\s+recomiendes)\s+"
+    r"(?:m[uú]sica|canciones?|artistas?|cantantes?|g[eé]neros?)|"
+    r"desactiva\s+(?:las\s+)?recomendaciones)"
+    r"\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_RECOMMENDATIONS_ENABLED = re.compile(
+    r"^(?:activa\s+(?:las\s+)?recomendaciones|"
+    r"vuelve\s+a\s+recomendar(?:me)?(?:\s+(?:m[uú]sica|canciones?|algo))?|"
+    r"ya\s+puedes\s+recomendarme\s+(?:m[uú]sica|canciones?|algo))"
+    r"\s*[.!?]*$",
     re.IGNORECASE,
 )
 _SESSION_START = re.compile(
@@ -336,13 +612,21 @@ _CONFIRMATION_NO = re.compile(
 )
 _LIST_QUEUE = re.compile(
     r"^(?:mu[eé]strame|muestra|abre|ens[eé]ñame|ver)\s+"
-    r"(?:la\s+)?(?:cola|lista)(?:\s+de\s+(?:m[uú]sica|reproducci[oó]n))?"
+    r"(?:(?:el|la|los|las)\s+)?"
+    r"(?:cola|lista|listado|playlist(?!\s+de\s+(?:las?\s+)?canciones)|"
+    r"canciones)"
+    r"(?:\s+de\s+(?:(?:la\s+)?m[uú]sica|reproducci[oó]n|"
+    r"(?:las?\s+)?canciones))?"
+    r"(?:\s+(?:que\s+)?(?:se\s+)?(?:est[aá]n\s+)?"
+    r"(?:sonando|suenan|reproduciendo|reproduci[eé]ndose|escuchando))?"
+    r"(?:\s+en\s+reproducci[oó]n)?"
     r"\s*[.!?]*$|^qu[eé]\s+sigue\s*[.!?]*$",
     re.IGNORECASE,
 )
 _QUEUE_ADD = re.compile(
-    r"^(?:pon(?:me)?|coloca|agrega|añade|anade|mete)\s+"
-    r"(?:(?:en|a)\s+(?:la\s+)?cola(?:\s+de\s+m[uú]sica)?\s+(.+?)|"
+    r"^(?:pon(?:me)?|coloca(?:me)?|agrega|añade|anade|mete)\s+"
+    r"(?:(?:en|a)\s+(?:la\s+)?cola(?:\s+de\s+m[uú]sica)?\s+"
+    r"(?:a\s+)?(.+?)|"
     r"(.+?)\s+(?:en|a)\s+(?:la\s+)?cola(?:\s+de\s+m[uú]sica)?)"
     r"\s*[.!?]*$",
     re.IGNORECASE,
@@ -385,9 +669,20 @@ _TASTE_TEMPORARY = re.compile(
 )
 _TASTE_PERMANENT = re.compile(
     r"^(?:no quiero volver a escuchar|no vuelvas a poner|"
-    r"no pongas mas|nunca mas pongas|bloquea|odio|detesto|"
-    r"ya me canse de|no me gusta|no recomiendes)\s+"
+    r"nunca mas pongas|bloquea|odio|detesto|ya me canse de|"
+    r"no me gust(?:a|an)|tampoco me gust(?:a|an)|"
+    r"no(?: me)? recomiendes|"
+    r"(?:tampoco|ni)\s+(?:me\s+)?(?:recomiendes|sugieras)|"
+    r"no\s+(?:me\s+)?(?:sugieras|recomiendes)|"
+    r"no quiero recomendaciones? de|no quiero que me recomiendes|"
+    r"deja de recomendarme|evita recomendarme|"
+    r"no me pongas|no pongas(?:\s+mas)?|no me vuelvas a recomendar|"
+    r"no vuelvas a recomendarme)\s+"
     r"(?:mas\s+|más\s+)?(.+?)\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_TASTE_PERMANENT_TRAILING = re.compile(
+    r"^(?:y\s+)?(.+?)\s+tampoco\s+me\s+gust(?:a|an)\s*[.!?]*$",
     re.IGNORECASE,
 )
 _TASTE_PERMANENT_MULTI = re.compile(
@@ -435,8 +730,9 @@ _REMOVE_VOLUME = re.compile(
 )
 _KNOWN_GENRES = {
     "bachata", "baladas", "boleros", "champeta", "clasica", "cumbia",
-    "electronica", "jazz", "merengue", "pop", "regueton", "rancheras",
-    "rock", "salsa", "vallenato", "urbana",
+    "corridos", "corridos de mexico", "electronica", "jazz", "merengue",
+    "pop", "regueton", "rancheras", "rock", "salsa", "trap", "vallenato",
+    "urbana",
 }
 
 
@@ -462,6 +758,12 @@ def _parse_taste_adjustment(
     multi_match = _TASTE_PERMANENT_MULTI.fullmatch(normalized)
     if multi_match is not None:
         genre = _original(phrase, multi_match, 1).strip()
+        genre = re.sub(
+            r"^(?:(?:de|del)\s+)?(?:la|el)\s+|^(?:de|del)\s+",
+            "",
+            genre,
+            flags=re.IGNORECASE,
+        ).strip()
         artist = _original(phrase, multi_match, 2).strip()
         targets: list[dict[str, str]] = []
         if genre:
@@ -476,6 +778,22 @@ def _parse_taste_adjustment(
                 intensity="strong",
                 phrase=phrase,
                 targets=targets,
+            )
+
+    match = _TASTE_PERMANENT_TRAILING.fullmatch(normalized)
+    if match is not None:
+        target = _original(phrase, match, 1).strip()
+        target_type, reference, value, position = _resolve_taste_target(target)
+        if target_type == "genre":
+            return MusicTasteAdjustment(
+                "block",
+                target_type,
+                reference=reference,
+                value=value,
+                position=position,
+                scope="permanent",
+                intensity="strong",
+                phrase=phrase,
             )
 
     if _TASTE_RESTORE_REPLY.fullmatch(normalized):
@@ -636,21 +954,73 @@ def _resolve_taste_target(
             position = int(position_value)
         if position is not None and 1 <= position <= 100:
             return "song", "position", "", position
-    if normalized in {"ese artista", "ese cantante", "ese man"}:
+    if normalized in {
+        "ese artista",
+        "este artista",
+        "ese cantante",
+        "este cantante",
+        "ese man",
+    }:
         return "artist", "current", "", None
-    for cue in ("artista ", "cantante "):
+    music_of_match = re.match(r"^(?:la )?musica de (.+)$", normalized)
+    if music_of_match is not None:
+        genre = music_of_match.group(1).strip()
+        prefix_length = (
+            len("la musica de ")
+            if normalized.startswith("la musica de ")
+            else len("musica de ")
+        )
+        value = target[prefix_length:].strip()
+        return (
+            ("genre", "name", value, None)
+            if genre in _KNOWN_GENRES
+            else ("artist", "name", value, None)
+        )
+    for cue in (
+        "artista ",
+        "el artista ",
+        "la artista ",
+        "artistas de ",
+        "cantante ",
+        "el cantante ",
+        "la cantante ",
+        "cantantes de ",
+    ):
         if normalized.startswith(cue):
             return "artist", "name", target[len(cue):].strip(), None
     if normalized.startswith("a "):
         return "artist", "name", target[2:].strip(), None
     if normalized.startswith("todo lo de "):
         return "artist", "name", target[len("todo lo de "):].strip(), None
-    for genre in _KNOWN_GENRES:
-        if normalized in (genre, f"el {genre}", f"la {genre}"):
-            genre_value = target.strip()
-            if normalized.startswith(("el ", "la ")):
-                genre_value = genre_value[3:].strip()
-            return "genre", "name", genre_value, None
+    for cue in (
+        "la musica de ",
+        "canciones de ",
+        "las canciones de ",
+        "temas de ",
+        "los temas de ",
+    ):
+        if normalized.startswith(cue):
+            return "artist", "name", target[len(cue):].strip(), None
+    for cue in (
+        "musica ",
+        "la musica ",
+        "genero ",
+        "el genero ",
+        "generos ",
+        "los generos ",
+        "estilo ",
+        "el estilo ",
+    ):
+        if normalized.startswith(cue):
+            return "genre", "name", target[len(cue):].strip(), None
+    for article in ("el ", "la ", "los ", "las "):
+        if (
+            normalized.startswith(article)
+            and normalized[len(article):] in _KNOWN_GENRES
+        ):
+            return "genre", "name", target[len(article):].strip(), None
+    if normalized in _KNOWN_GENRES:
+        return "genre", "name", target.strip(), None
     for prefix in ("la cancion ", "el tema ", "cancion ", "tema "):
         if normalized.startswith(prefix):
             return "song", "name", target[len(prefix):].strip(" \"'“”‘’"), None
@@ -660,9 +1030,75 @@ def _resolve_taste_target(
 
 
 def interpret_music_text(text: str) -> MusicCommand | None:
-    """Interpreta órdenes musicales inequívocas sin llamar al modelo de chat."""
+    """Interpreta una orden musical directa, incluso si tiene errores claros."""
+    command = _interpret_music_text_rules(text)
+    if command is not None or not _is_music_command_candidate(text):
+        return command
+    return _interpret_music_text_with_model(text)
+
+
+def interpret_compound_music_commands(
+    text: str,
+) -> tuple[MusicCommand, ...] | None:
+    """Interpreta órdenes musicales compuestas y conserva el orden original."""
     if not isinstance(text, str):
         return None
+    stripped_text = text.strip()
+    separator = (
+        re.compile(r"[;\r\n]+")
+        if stripped_text.startswith("/")
+        else _COMPOUND_MUSIC_SEPARATOR
+    )
+    clauses = [
+        clause.strip()
+        for clause in separator.split(stripped_text)
+        if clause.strip()
+    ]
+    if len(clauses) < 2:
+        return None
+    if len(clauses) > 12:
+        raise ValueError("Se admiten hasta 12 órdenes musicales por mensaje.")
+    from .parser import parse_music_command
+
+    parsed_slash_commands = {
+        clause: parse_music_command(clause)
+        for clause in clauses
+        if clause.startswith("/")
+    }
+    if any(command is None for command in parsed_slash_commands.values()):
+        raise ValueError("Uno de los comandos slash de música no es válido.")
+    if not all(
+        clause in parsed_slash_commands
+        or _interpret_music_text_rules(clause) is not None
+        or _is_music_command_candidate(clause)
+        or any(
+            word in _COMPOUND_MUSIC_CUES
+            for word in re.findall(r"[a-z0-9]+", _normalize(clause))
+        )
+        for clause in clauses
+    ):
+        return None
+    commands = []
+    for clause in clauses:
+        command = parsed_slash_commands.get(clause)
+        if command is None:
+            command = _interpret_music_text_rules(clause)
+        if command is None:
+            command = _interpret_music_text_with_model(clause)
+        if command is None:
+            raise ValueError(
+                "No se pudo identificar una de las órdenes musicales."
+            )
+        commands.append(command)
+    return tuple(commands)
+
+
+def _interpret_music_text_rules(text: str) -> MusicCommand | None:
+    """Interpreta primero las órdenes deterministas sin llamar al modelo."""
+    if not isinstance(text, str):
+        return None
+
+
     phrase = text.strip()
     if not phrase or phrase.startswith("/"):
         return None
@@ -670,6 +1106,14 @@ def interpret_music_text(text: str) -> MusicCommand | None:
     if not phrase:
         return None
     normalized = _normalize(phrase)
+
+    if _MUSIC_SETTINGS_REQUEST.search(normalized):
+        return MusicCommand("settings_help")
+
+    if _SHOW_PLAYER.fullmatch(normalized):
+        return MusicCommand("player_show")
+    if _HIDE_PLAYER.fullmatch(normalized):
+        return MusicCommand("player_hide")
 
     match = _LIST_BLOCKED_MUSIC.fullmatch(normalized.lstrip("¿¡ \t"))
     if match is not None:
@@ -712,6 +1156,10 @@ def interpret_music_text(text: str) -> MusicCommand | None:
         return MusicCommand("confirmation_reply", mode="yes")
     if _CONFIRMATION_NO.fullmatch(normalized):
         return MusicCommand("confirmation_reply", mode="no")
+
+    match = _LIST_PLAYLISTS.fullmatch(normalized)
+    if match is not None:
+        return MusicCommand("playlist_list")
 
     if _LIST_QUEUE.fullmatch(normalized):
         return MusicCommand("queue_list")
@@ -776,6 +1224,11 @@ def interpret_music_text(text: str) -> MusicCommand | None:
     if _LIST_FAVORITES.fullmatch(normalized):
         return MusicCommand("favorite_list")
 
+    if _CLEAR_HISTORY.fullmatch(normalized):
+        return MusicCommand("history_clear")
+    if _LISTENING_METRICS.fullmatch(normalized):
+        return MusicCommand("listening_metrics")
+
     match = _LIST_HISTORY.fullmatch(normalized)
     if match is not None:
         return MusicCommand("history_list", match.group(1) or "20")
@@ -789,6 +1242,10 @@ def interpret_music_text(text: str) -> MusicCommand | None:
 
     if _RECOMMEND.fullmatch(normalized):
         return MusicCommand("recommendations_list")
+    if _RECOMMENDATIONS_DISABLED.fullmatch(normalized):
+        return MusicCommand("recommendations_toggle", mode="off")
+    if _RECOMMENDATIONS_ENABLED.fullmatch(normalized):
+        return MusicCommand("recommendations_toggle", mode="on")
 
     match = _IMPORT_YOUTUBE_PLAYLIST.fullmatch(normalized)
     if match is None:
@@ -830,9 +1287,12 @@ def interpret_music_text(text: str) -> MusicCommand | None:
     if _SESSION_STATUS.fullmatch(normalized):
         return MusicCommand("session_status")
 
-    match = _LIST_PLAYLISTS.fullmatch(normalized)
+    match = _LIST_PLAYLIST_CONTENTS.fullmatch(normalized)
     if match is not None:
-        return MusicCommand("playlist_list")
+        return MusicCommand(
+            "playlist_show",
+            name=_original(phrase, match, 1) if match.group(1) else "",
+        )
 
     match = _CREATE_PLAYLIST.fullmatch(normalized)
     if match is not None:
@@ -844,6 +1304,12 @@ def interpret_music_text(text: str) -> MusicCommand | None:
             "playlist_add",
             argument=_original(phrase, match, 1),
             name=_original(phrase, match, 2),
+        )
+    match = _ADD_PLAYLIST_INCOMPLETE.fullmatch(normalized)
+    if match is not None:
+        return MusicCommand(
+            "playlist_add",
+            name=_original(phrase, match, 1) if match.group(1) else "",
         )
 
     match = _REMOVE_PLAYLIST.fullmatch(normalized)
@@ -981,11 +1447,149 @@ def interpret_music_text(text: str) -> MusicCommand | None:
     if match is not None:
         query = _original(phrase, match, 1)
         if query:
+            if _normalize(query) in {"muisca", "muscia"}:
+                return MusicCommand("play_personalized")
             if _normalize(query) in _NON_ARTIST_SOURCES or _TASTE_WORDS.search(query):
                 return MusicCommand("play", query, mode="taste")
             return MusicCommand("play", query)
 
     return None
+
+
+def _is_music_command_candidate(text: str) -> bool:
+    normalized = _normalize(text)
+    if re.match(
+        r"^\s*[¿¡]?\s*(?:como\b|que\s+(?:es|significa)\b|"
+        r"por\s+que\b|para\s+que\s+sirve\b|que\s+opinas\b|"
+        r"que\s+piensas\b|que\s+te\s+parece\b|te\s+gusta\b)",
+        normalized,
+    ):
+        return False
+    words = re.findall(r"[a-z0-9]+", normalized)
+    exact_cues: set[str] = set()
+    fuzzy_cues: set[str] = set()
+    strong_fuzzy_queries: set[str] = set()
+    for word in words:
+        if word in _MUSIC_COMMAND_CUES:
+            exact_cues.add(word)
+        else:
+            for cue in _MUSIC_COMMAND_CUES:
+                if not _matches_music_cue(word, cue):
+                    continue
+                fuzzy_cues.add(cue)
+                if (
+                    cue in _MUSIC_QUERY_CUES
+                    and SequenceMatcher(None, word, cue).ratio() >= 0.88
+                ):
+                    strong_fuzzy_queries.add(cue)
+    fuzzy_actions = fuzzy_cues & _MUSIC_ACTION_CUES
+    has_query_cue = bool(
+        (exact_cues | fuzzy_cues) & _MUSIC_QUERY_CUES
+    )
+    return bool(
+        exact_cues & _MUSIC_ACTION_CUES
+        or exact_cues & _MUSIC_QUERY_CUES
+        or (
+            fuzzy_actions
+            and (
+                any(len(cue) >= 4 for cue in fuzzy_actions)
+                or has_query_cue
+                or "musica" in (exact_cues | fuzzy_cues)
+            )
+        )
+        or strong_fuzzy_queries
+        or (
+            fuzzy_cues & _MUSIC_QUERY_CUES
+            and len(fuzzy_cues) > 1
+        )
+        or (
+            ("musica" in exact_cues or "musica" in fuzzy_cues)
+            and _TASTE_CONTEXT.search(normalized) is not None
+        )
+    )
+
+
+def _matches_music_cue(word: str, cue: str) -> bool:
+    if word == cue:
+        return True
+    if len(word) >= 3 and len(cue) >= 3 and _one_edit_apart(word, cue):
+        return True
+    return (
+        len(word) >= 4
+        and len(cue) >= 4
+        and abs(len(word) - len(cue)) <= 2
+        and SequenceMatcher(None, word, cue).ratio() >= 0.82
+    )
+
+
+def _one_edit_apart(first: str, second: str) -> bool:
+    if abs(len(first) - len(second)) > 1:
+        return False
+    if len(first) == len(second):
+        differences = [
+            index
+            for index, (left, right) in enumerate(zip(first, second))
+            if left != right
+        ]
+        if len(differences) == 1:
+            return True
+        return (
+            len(differences) == 2
+            and differences[1] == differences[0] + 1
+            and first[differences[0]] == second[differences[1]]
+            and first[differences[1]] == second[differences[0]]
+        )
+
+    shorter, longer = (
+        (first, second) if len(first) < len(second) else (second, first)
+    )
+    short_index = 0
+    long_index = 0
+    skipped = False
+    while short_index < len(shorter) and long_index < len(longer):
+        if shorter[short_index] == longer[long_index]:
+            short_index += 1
+            long_index += 1
+        elif skipped:
+            return False
+        else:
+            skipped = True
+            long_index += 1
+    return True
+
+
+def _interpret_music_text_with_model(text: str) -> MusicCommand | None:
+    from modules.IA_module.ollama_server import chat_ollama
+    from modules.model_settings import load_model_preferences
+    from .parser import parse_music_command
+
+    result = chat_ollama(
+        model=load_model_preferences().classification_model,
+        messages=[
+            {"role": "system", "content": _MUSIC_COMMAND_INSTRUCTIONS},
+            {"role": "user", "content": text},
+        ],
+        format=_MUSIC_COMMAND_FORMAT,
+        think=False,
+        options={"temperature": 0, "num_predict": 120, "num_ctx": 2048},
+    )
+    content = result["message"]["content"]
+    try:
+        response = json.loads(content)
+    except (json.JSONDecodeError, TypeError) as error:
+        raise ValueError("El modelo devolvió una orden musical inválida") from error
+    if not isinstance(response, dict) or not isinstance(
+        response.get("command"), str
+    ):
+        raise ValueError("El modelo devolvió un comando musical inválido")
+
+    command_text = response["command"].strip()
+    if not command_text:
+        return None
+    if not command_text.startswith("/") or "\n" in command_text:
+        return None
+    command = parse_music_command(command_text)
+    return command
 
 
 def _normalize(text: str) -> str:

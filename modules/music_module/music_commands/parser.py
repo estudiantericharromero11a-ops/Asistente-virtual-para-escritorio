@@ -23,6 +23,19 @@ def parse_music_command(text: str) -> MusicCommand | None:
     argument = remainder.strip()
 
     if normalized_command == "/play":
+        if argument.casefold().strip(" .!?") in (
+            "musica",
+            "música",
+            "music",
+            "cancion",
+            "canción",
+            "canciones",
+            "una cancion",
+            "una canción",
+            "algo que me guste",
+            "lo que sea",
+        ):
+            return MusicCommand("play_personalized")
         return MusicCommand("play", argument)
     if normalized_command == "/artist":
         return MusicCommand("play_artist", argument)
@@ -64,6 +77,20 @@ def parse_music_command(text: str) -> MusicCommand | None:
         return MusicCommand("shuffle", argument.casefold())
     if normalized_command in ("/pause", "/resume", "/stop") and not argument:
         return MusicCommand(normalized_command[1:])
+    if normalized_command == "/player":
+        visibility = argument.casefold()
+        if visibility in ("show", "mostrar", "open", "abrir"):
+            return MusicCommand("player_show")
+        if visibility in ("hide", "ocultar", "close", "cerrar"):
+            return MusicCommand("player_hide")
+    if normalized_command in ("/volume", "/volumen"):
+        level = argument.casefold()
+        if level in ("up", "subir"):
+            return MusicCommand("volume_up")
+        if level in ("down", "bajar"):
+            return MusicCommand("volume_down")
+        if level.isdecimal() and 0 <= int(level) <= 100:
+            return MusicCommand("volume", level)
 
     if normalized_command == "/playlist":
         operation, _, remainder = argument.partition(" ")
@@ -71,8 +98,20 @@ def parse_music_command(text: str) -> MusicCommand | None:
         remainder = remainder.strip()
         if operation in ("list", "listar") and not remainder:
             return MusicCommand("playlist_list")
+        if operation in ("show", "mostrar", "songs", "canciones"):
+            return MusicCommand("playlist_show", name=remainder)
         if operation in ("create", "crear") and remainder:
             return MusicCommand("playlist_create", name=remainder)
+        if operation in ("delete", "eliminar", "borrar") and remainder:
+            return MusicCommand("playlist_delete", name=remainder)
+        if operation in ("rename", "renombrar", "cambiar"):
+            old_name, separator, new_name = remainder.partition(" -- ")
+            if separator and old_name.strip() and new_name.strip():
+                return MusicCommand(
+                    "playlist_rename",
+                    argument=new_name.strip(),
+                    name=old_name.strip(),
+                )
         if operation in ("play", "reproduce") and remainder:
             return MusicCommand("playlist_play", name=remainder)
         if operation in ("import", "importar") and remainder:
@@ -203,9 +242,28 @@ def parse_music_command(text: str) -> MusicCommand | None:
             if not remainder:
                 return MusicCommand("profile_list")
         if normalized_operation in ("history", "historial"):
+            history_operation = remainder.casefold().split()
+            if history_operation and history_operation[0] in (
+                "clear",
+                "limpiar",
+                "borrar",
+                "delete",
+            ):
+                confirmed = len(history_operation) == 2 and history_operation[1] in (
+                    "confirm",
+                    "confirmed",
+                    "confirmar",
+                    "confirmado",
+                )
+                return MusicCommand(
+                    "history_clear",
+                    mode="confirmed" if confirmed else "",
+                )
             limit = remainder if remainder else "20"
             if limit.isdecimal():
                 return MusicCommand("history_list", limit)
+        if normalized_operation in ("metrics", "metricas", "métricas"):
+            return MusicCommand("listening_metrics")
         if normalized_operation in ("blocks", "blocked", "bloqueos", "bloqueados"):
             entity_types = {
                 "artist": "artist",
@@ -238,12 +296,27 @@ def parse_music_command(text: str) -> MusicCommand | None:
             return MusicCommand("favorite_remove", query.strip())
     if normalized_command in ("/favorites", "/favoritos") and not argument:
         return MusicCommand("favorite_list")
-    if normalized_command in ("/recommend", "/recomendaciones") and not argument:
-        return MusicCommand("recommendations_list")
-    if normalized_command == "/music" and argument.casefold() in (
-        "recommend",
-        "recomendar",
-        "recomendaciones",
-    ):
-        return MusicCommand("recommendations_list")
+    if normalized_command in ("/recommend", "/recomendaciones"):
+        if not argument:
+            return MusicCommand("recommendations_list")
+        recommendation_state = argument.casefold()
+        if recommendation_state in ("on", "activar", "activa"):
+            return MusicCommand("recommendations_toggle", mode="on")
+        if recommendation_state in ("off", "desactivar", "desactiva"):
+            return MusicCommand("recommendations_toggle", mode="off")
+    if normalized_command == "/music":
+        operation, _, remainder = argument.partition(" ")
+        if operation.casefold() in (
+            "recommend",
+            "recommendations",
+            "recomendar",
+            "recomendaciones",
+        ):
+            recommendation_state = remainder.casefold().strip()
+            if recommendation_state in ("on", "activar", "activa"):
+                return MusicCommand("recommendations_toggle", mode="on")
+            if recommendation_state in ("off", "desactivar", "desactiva"):
+                return MusicCommand("recommendations_toggle", mode="off")
+            if not recommendation_state:
+                return MusicCommand("recommendations_list")
     return None

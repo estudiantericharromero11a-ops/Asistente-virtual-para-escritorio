@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from tkinter import messagebox, ttk
 
-from modules.music_module.music_settings import MusicBehaviorSettings
+from modules.music_module.storage.settings import MusicBehaviorSettings
 from modules.interface.window_geometry import WindowGeometryManager
 
 _ENTITY_TYPE_LABELS = {
@@ -84,6 +84,7 @@ class MusicSettingsDialog:
         self._selected_playlist: str | None = None
         self._closed = False
         self._confirm_clear_queue = True
+        self._last_playback_state: Mapping[str, object] | None = None
         self._results: queue.Queue[tuple[str, object]] = queue.Queue()
         self._result_window: tk.Toplevel | None = None
         self._result_output: tk.Text | None = None
@@ -103,6 +104,9 @@ class MusicSettingsDialog:
             )
 
         self._build_ui()
+        self.window.bind("<F6>", self._previous_from_keyboard)
+        self.window.bind("<F7>", self._toggle_playback_from_keyboard)
+        self.window.bind("<F8>", self._skip_from_keyboard)
         self.apply_theme(
             colors,
             font_family=font_family,
@@ -344,7 +348,10 @@ class MusicSettingsDialog:
         session = self._tab("Sesión y cola", scrollable=True)
         session_section = self._section(session, "Reanudación y límites")
         for key, label, minimum, maximum in (
-            ("history_context_limit", "Canciones recientes para personalizar", 1, 100),
+            ("history_context_limit", "Canciones recientes para personalizar", 1, 5000),
+            ("affinity_half_life_days", "Vida media de afinidad (días)", 1, 365),
+            ("session_affinity_limit", "Tamaño del perfil de sesión", 1, 30),
+            ("session_affinity_weight", "Peso del perfil de sesión (%)", 0, 100),
             ("session_expiration_hours", "Caducar sesión tras inactividad (horas)", 1, 720),
             ("session_duration_minutes", "Duración de sesión musical (minutos)", 5, 240),
         ):
@@ -615,11 +622,18 @@ class MusicSettingsDialog:
             self._toggle_player,
         )
         self._player_button.pack(anchor="e", pady=(0, 2))
+        self._label(
+            tab,
+            "Atajos: F6 anterior · F7 pausar o reanudar · F8 siguiente",
+            foreground="muted",
+            size=8,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(4, 0))
         self._update_player_button()
 
     def _build_queue_tab(self) -> None:
         tab = self._tab("Cola e historial", scrollable=True)
-        self._queue_tab = tab
+        self._queue_tab = tab.master.master
         current = self._section(tab, "Sonando ahora")
         self._queue_current = tk.StringVar(value="Nada reproduciéndose")
         self._label(
@@ -676,18 +690,20 @@ class MusicSettingsDialog:
     ) -> ttk.Treeview:
         tree = ttk.Treeview(
             parent,
-            columns=("title", "artist", "genre"),
+            columns=("title", "artist", "genre", "origin"),
             show="headings",
             height=height,
             style="Music.Treeview",
             selectmode="browse",
         )
-        tree.heading("title", text="Canción")
-        tree.heading("artist", text="Artista")
-        tree.heading("genre", text="Género")
-        tree.column("title", width=300, anchor=tk.W)
-        tree.column("artist", width=180, anchor=tk.W)
-        tree.column("genre", width=150, anchor=tk.W)
+        tree.heading("title", text="Canción", anchor=tk.CENTER)
+        tree.heading("artist", text="Artista", anchor=tk.CENTER)
+        tree.heading("genre", text="Género", anchor=tk.CENTER)
+        tree.heading("origin", text="Origen", anchor=tk.CENTER)
+        tree.column("title", width=250, anchor=tk.CENTER, minwidth=140)
+        tree.column("artist", width=160, anchor=tk.CENTER, minwidth=110)
+        tree.column("genre", width=120, anchor=tk.CENTER, minwidth=90)
+        tree.column("origin", width=130, anchor=tk.CENTER, minwidth=90)
         tree.pack(fill=tk.X, expand=True)
         return tree
 
@@ -709,8 +725,13 @@ class MusicSettingsDialog:
             selectmode="browse",
         )
         for key, heading, width in columns:
-            tree.heading(key, text=heading)
-            tree.column(key, width=width, anchor=tk.W)
+            tree.heading(key, text=heading, anchor=tk.CENTER)
+            tree.column(
+                key,
+                width=width,
+                anchor=tk.CENTER,
+                minwidth=min(width, 110),
+            )
         scrollbar = ttk.Scrollbar(
             container,
             orient=tk.VERTICAL,
@@ -940,7 +961,7 @@ class MusicSettingsDialog:
         playlists = self._section(tab, "Playlists locales")
         self._label(
             playlists,
-            "Nombre de la playlist",
+            "Nombre de la playlist (nuevo nombre al cambiarla)",
             foreground="muted",
             size=8,
             anchor="w",
@@ -959,6 +980,11 @@ class MusicSettingsDialog:
                 "/playlist create ",
                 "Escribe el nombre de la playlist.",
             ),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        self._button(
+            playlist_actions,
+            "Cambiar nombre",
+            self._rename_selected_playlist,
         ).pack(side=tk.LEFT, padx=(0, 6))
         self._button(
             playlist_actions,
@@ -984,6 +1010,18 @@ class MusicSettingsDialog:
             "<<TreeviewSelect>>",
             self._select_playlist,
         )
+        self._label(
+            playlists,
+            "Haz clic en una fila para seleccionarla; la selección se conserva al actualizar.",
+            foreground="muted",
+            size=8,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(8, 0))
+        self._button(
+            playlists,
+            "Eliminar playlist seleccionada",
+            self._delete_selected_playlist,
+        ).pack(anchor="e", pady=(6, 0))
         self._label(
             playlists,
             "Canciones de la playlist seleccionada",
@@ -1235,11 +1273,13 @@ class MusicSettingsDialog:
         if not values or not str(values[0]).strip():
             return
         playlist_name = str(values[0]).strip()
+        already_selected = playlist_name == self._selected_playlist
         self._selected_playlist = playlist_name
         self._playlist_entry.delete(0, tk.END)
         self._playlist_entry.insert(0, playlist_name)
         self._playlist_query.delete(0, tk.END)
-        self._refresh_library_state(playlist_name)
+        if not already_selected:
+            self._refresh_library_state(playlist_name)
 
     def _select_playlist_track(self, event: tk.Event) -> None:
         if event.widget is not self._playlist_tracks_tree:
@@ -1251,6 +1291,69 @@ class MusicSettingsDialog:
         if values and str(values[0]).strip():
             self._playlist_query.delete(0, tk.END)
             self._playlist_query.insert(0, str(values[0]))
+
+    def _delete_selected_playlist(self) -> None:
+        playlist_info = self._selected_playlist_info()
+        if playlist_info is None:
+            self._append_output("Selecciona la playlist que quieres eliminar.")
+            self._playlists_tree.focus_set()
+            return
+        playlist_name, track_count = playlist_info
+        count_description = (
+            f" y sus {track_count} canciones guardadas"
+            if track_count
+            else " y sus canciones guardadas"
+        )
+        if not messagebox.askyesno(
+            "Eliminar playlist local",
+            (
+                f"¿Eliminar la playlist local «{playlist_name}»"
+                f"{count_description}? "
+                "Esto no afecta la cola de reproducción ni listas externas "
+                "y no se puede deshacer."
+            ),
+            parent=self.window,
+        ):
+            return
+        self._send_command(
+            f"/playlist delete {playlist_name}",
+            result_title="Eliminar playlist local",
+        )
+
+    def _rename_selected_playlist(self) -> None:
+        playlist_info = self._selected_playlist_info()
+        if playlist_info is None:
+            self._append_output("Selecciona la playlist que quieres renombrar.")
+            self._playlists_tree.focus_set()
+            return
+        old_name, _ = playlist_info
+        new_name = self._playlist_entry.get().strip()
+        if not new_name:
+            self._append_output("Escribe el nuevo nombre de la playlist.")
+            self._playlist_entry.focus_set()
+            return
+        if new_name == old_name:
+            self._append_output("Escribe un nombre distinto para la playlist.")
+            self._playlist_entry.focus_set()
+            return
+        self._send_command(
+            f"/playlist rename {old_name} -- {new_name}",
+            result_title="Cambiar nombre de playlist",
+        )
+
+    def _selected_playlist_info(self) -> tuple[str, str] | None:
+        selected = self._playlists_tree.selection()
+        if selected:
+            values = self._playlists_tree.item(selected[0], "values")
+            if values and str(values[0]).strip():
+                return (
+                    str(values[0]).strip(),
+                    str(values[1]).strip() if len(values) > 1 else "",
+                )
+            return None
+        if self._selected_playlist is None:
+            return None
+        return self._selected_playlist, ""
 
     def _submit_search_event(self, event: tk.Event) -> str | None:
         if event.widget is self._search_entry:
@@ -1533,6 +1636,7 @@ class MusicSettingsDialog:
                 self._refresh_library_state(self._selected_playlist)
             else:
                 self._selected_playlist = None
+                self._playlist_entry.delete(0, tk.END)
                 self._populate_selection_tree(
                     self._playlist_tracks_tree,
                     [],
@@ -1547,16 +1651,25 @@ class MusicSettingsDialog:
         prefix: str,
         columns: tuple[str, ...],
     ) -> None:
+        selected = tree.selection()
+        selected_values = (
+            tuple(str(value) for value in tree.item(selected[0], "values"))
+            if selected
+            else None
+        )
         for item_id in tree.get_children():
             tree.delete(item_id)
         for index, item in enumerate(items):
             values = tuple(str(item.get(column, "") or "") for column in columns)
-            tree.insert(
+            item_id = tree.insert(
                 "",
                 tk.END,
                 iid=f"{prefix}-{index}",
                 values=values,
             )
+            if selected_values == values:
+                tree.selection_set(item_id)
+                tree.focus(item_id)
 
     def _apply_policy_values(self, value: object) -> None:
         if not isinstance(value, Mapping):
@@ -1664,6 +1777,21 @@ class MusicSettingsDialog:
             f"Orden enviada: {command}",
             result_title=result_title,
         )
+
+    def _previous_from_keyboard(self, _event: tk.Event) -> str:
+        self._send_command("/previous")
+        return "break"
+
+    def _toggle_playback_from_keyboard(self, _event: tk.Event) -> str:
+        state = self._last_playback_state
+        if state is not None and state.get("active"):
+            command = "/resume" if state.get("paused") else "/pause"
+            self._send_command(command)
+        return "break"
+
+    def _skip_from_keyboard(self, _event: tk.Event) -> str:
+        self._send_command("/skip")
+        return "break"
 
     def _selected_queue_index(self) -> int | None:
         selected = self._queue_tree.selection()
@@ -1913,6 +2041,7 @@ class MusicSettingsDialog:
     def _render_state(self, value: object) -> None:
         if not isinstance(value, Mapping):
             return
+        self._last_playback_state = value
         title = str(value.get("title") or "Nada reproduciéndose")
         artist = str(value.get("artist") or "")
         active = bool(value.get("active"))
@@ -2030,6 +2159,7 @@ class MusicSettingsDialog:
             title = current_track.get("title")
             artist = current_track.get("artist", "")
             genre = current_track.get("genre", "")
+            origin = current_track.get("playback_origin", "unknown")
             if isinstance(title, str):
                 tree.insert(
                     "",
@@ -2038,7 +2168,8 @@ class MusicSettingsDialog:
                     values=(
                         f"▶ {title}",
                         artist if isinstance(artist, str) else "",
-                        genre if isinstance(genre, str) else "",
+                        _display_genre(genre),
+                        _playback_origin_label(origin),
                     ),
                 )
         for index, track in enumerate(value):
@@ -2046,6 +2177,7 @@ class MusicSettingsDialog:
                 continue
             title = track.get("title")
             artist = track.get("artist", "")
+            origin = track.get("playback_origin", "unknown")
             if not isinstance(title, str):
                 continue
             tree.insert(
@@ -2055,11 +2187,8 @@ class MusicSettingsDialog:
                 values=(
                     title,
                     artist if isinstance(artist, str) else "",
-                    (
-                        track.get("genre", "")
-                        if isinstance(track.get("genre", ""), str)
-                        else ""
-                    ),
+                    _display_genre(track.get("genre", "")),
+                    _playback_origin_label(origin),
                 ),
             )
         if selected_index is not None:
@@ -2251,6 +2380,7 @@ class MusicSettingsDialog:
             activebackground=self._colors["primary"],
         )
         style = ttk.Style(self.window)
+        style.theme_use("clam")
         style.configure(
             "Music.TNotebook",
             background=self._colors["background"],
@@ -2319,3 +2449,20 @@ class MusicSettingsDialog:
         if self.window.winfo_exists():
             self.window.destroy()
         self._on_close()
+
+
+def _playback_origin_label(origin: object) -> str:
+    if not isinstance(origin, str):
+        return "Desconocido"
+    return {
+        "manual": "Manual",
+        "playlist": "Playlist",
+        "autoplay": "Automática",
+        "unknown": "Desconocido",
+    }.get(origin, "Desconocido")
+
+
+def _display_genre(genre: object) -> str:
+    if not isinstance(genre, str) or not genre.strip():
+        return "No disponible"
+    return genre.strip()

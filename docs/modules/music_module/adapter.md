@@ -22,6 +22,7 @@ controlador interno.
 | `shuffle` | `payload["enabled"]`: booleano | Mezcla las canciones pendientes o deja de mezclarlas, conservando el orden actual |
 | `playlist_create` | `payload["name"]`: nombre local | Crea una playlist local |
 | `playlist_list` | Sin campos | Lista playlists locales y cantidad de canciones |
+| `playlist_show` | `payload["name"]`: opcional | Muestra las canciones de una playlist; si se omite y solo hay una, la elige; con varias solicita el nombre |
 | `playlist_add` | `payload["name"]`, `payload["query"]` | Guarda una búsqueda en una playlist local |
 | `playlist_import` | `payload["source"]`: URL de playlist de YouTube | Importa en segundo plano las entradas accesibles con metadatos a una playlist local llamada como la playlist remota, sin reproducirlas |
 | `playlist_remove` | `payload["name"]`, `payload["query"]` | Quita una coincidencia inequívoca de una playlist local |

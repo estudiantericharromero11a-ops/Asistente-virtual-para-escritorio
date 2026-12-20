@@ -27,8 +27,14 @@ de solo lectura.
 El Core es intencionalmente independiente de los módulos de THANIA: no carga
 preferencias de modelos ni conoce sus bases de datos. El lanzador compone esas
 dependencias e inyecta despachadores cuando un módulo necesita solicitar
-operaciones de otro. Así, la conversación y los controles de búsqueda laboral
-usan `Core.dispatch` en vez de invocar directamente métodos de otro módulo.
+operaciones de otro. Los módulos usan `Core.dispatch` en vez de invocar
+directamente métodos de otros módulos.
+
+Los contratos compartidos tampoco incorporan campos específicos de un módulo.
+Por ejemplo, el origen de una reproducción (manual, playlist o autoplay) y la
+protección de las canciones añadidas por la persona pertenecen al módulo de
+música: el controlador musical asigna y conserva esos datos, mientras que Core
+solo valida y despacha las solicitudes y respuestas genéricas.
 
 ## Ejemplo mínimo
 

@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
 from core.contracts import ModuleEvent, ModuleRequest, ModuleResponse
 from core.core import Core
 from core.process_log import log_process
 from modules.IA_module.stop_control import es_comando_silencio
+from modules.IA_module.conversation_store import ConversationStore
+
+if TYPE_CHECKING:
+    from modules.music_module.music_commands import MusicCommand
 
 _LONGFORM_REQUEST = re.compile(
     r"\b(?:mix(?:es)?|mezcla(?:s)?|medley|playlists?|"
@@ -24,9 +29,17 @@ _LONGFORM_REQUEST = re.compile(
 class ChatRouter:
     """Conecta el chat con IA y coordina las acciones emitidas por IA."""
 
-    def __init__(self, core: Core) -> None:
+    def __init__(
+        self,
+        core: Core,
+        conversation_store: ConversationStore | None = None,
+    ) -> None:
         self._core = core
+        self._conversation_store = conversation_store
+        self._active_conversation_id: str | None = None
         self._music_queue_requested: Callable[[], None] | None = None
+        self._music_player_requested: Callable[[], None] | None = None
+        self._music_player_hidden: Callable[[], None] | None = None
 
     def set_music_queue_requested_callback(
         self,
@@ -34,6 +47,20 @@ class ChatRouter:
     ) -> None:
         """Conecta la orden de mostrar la cola con la ventana de música."""
         self._music_queue_requested = callback
+
+    def set_music_player_requested_callback(
+        self,
+        callback: Callable[[], None] | None,
+    ) -> None:
+        """Conecta la orden de mostrar el reproductor gráfico."""
+        self._music_player_requested = callback
+
+    def set_music_player_hidden_callback(
+        self,
+        callback: Callable[[], None] | None,
+    ) -> None:
+        """Conecta la orden de ocultar el reproductor gráfico."""
+        self._music_player_hidden = callback
 
     def enviar(
         self,
@@ -49,9 +76,21 @@ class ChatRouter:
 
         respuesta_comando = self._dispatch_music_command(texto, mostrar)
         if respuesta_comando is not None:
+            self._registrar_turno_musical(texto, respuesta_comando)
             return respuesta_comando
 
         return self._dispatch_ai_chat(texto, mostrar)
+
+    def enviar_comando_musica(
+        self,
+        texto: str,
+        mostrar: Callable[[str], None],
+    ) -> ModuleResponse:
+        """Envía órdenes desde los controles musicales sin añadirlas al chat."""
+        response = self._dispatch_music_command(texto, mostrar)
+        if response is None:
+            raise ValueError("El control no generó un comando musical válido")
+        return response
 
     def _dispatch_ai_chat(
         self,
@@ -85,13 +124,101 @@ class ChatRouter:
         mostrar(response_text)
         return ModuleResponse({"text": response_text})
 
-    def nueva_conversacion(self) -> str:
-        """Crea un contexto nuevo mediante el módulo de IA."""
+    def nueva_conversacion(self) -> dict[str, object]:
+        """Crea una conversación nueva mediante el módulo de IA."""
         response = self._core.dispatch("ia", ModuleRequest("new_chat"))
         text = response.payload.get("text")
         if not isinstance(text, str):
             raise TypeError("El módulo de IA debe devolver texto de bienvenida")
-        return text
+        state = self._require_conversation_state(response)
+        self._active_conversation_id = state["id"]
+        return {**state, "text": text}
+
+    def conversaciones_guardadas(self) -> list[dict[str, str]]:
+        if self._conversation_store is None:
+            raise RuntimeError("El almacenamiento de conversaciones no está configurado")
+        return [
+            {
+                "id": conversation.id,
+                "title": conversation.title,
+                "updated_at": conversation.updated_at,
+            }
+            for conversation in self._conversation_store.list_conversations()
+        ]
+
+    def conversacion_actual(self) -> dict[str, object]:
+        response = self._core.dispatch("ia", ModuleRequest("current_chat"))
+        state = self._require_conversation_state(response)
+        self._active_conversation_id = state["id"]
+        return state
+
+    def abrir_conversacion(self, conversation_id: str) -> dict[str, object]:
+        response = self._core.dispatch(
+            "ia",
+            ModuleRequest("open_chat", {"id": conversation_id}),
+        )
+        state = self._require_conversation_state(response)
+        self._active_conversation_id = state["id"]
+        return state
+
+    def borrar_conversacion(self, conversation_id: str) -> dict[str, object]:
+        response = self._core.dispatch(
+            "ia",
+            ModuleRequest("delete_chat", {"id": conversation_id}),
+        )
+        state = self._require_conversation_state(response)
+        self._active_conversation_id = state["id"]
+        return state
+
+    def _registrar_turno_musical(
+        self,
+        texto_usuario: str,
+        response: ModuleResponse,
+    ) -> None:
+        conversation_id = self._active_conversation_id
+        respuesta = response.payload.get("text")
+        if conversation_id is None or not isinstance(respuesta, str):
+            return
+        if self._core.is_module_active("ia") is True:
+            self._core.dispatch(
+                "ia",
+                ModuleRequest(
+                    "record_turn",
+                    {"user_text": texto_usuario, "assistant_text": respuesta},
+                ),
+                log_request=False,
+            )
+        elif self._conversation_store is not None:
+            self._conversation_store.append_turn(
+                conversation_id,
+                texto_usuario,
+                respuesta,
+            )
+
+    @staticmethod
+    def _require_conversation_state(
+        response: ModuleResponse,
+    ) -> dict[str, object]:
+        conversation_id = response.payload.get("id")
+        title = response.payload.get("title")
+        messages = response.payload.get("messages")
+        if conversation_id is not None and not isinstance(conversation_id, str):
+            raise TypeError("La conversación debe devolver un ID válido")
+        if not isinstance(title, str):
+            raise TypeError("La conversación debe devolver un título")
+        if not isinstance(messages, list) or any(
+            not isinstance(message, dict)
+            or not isinstance(message.get("role"), str)
+            or message.get("role") not in {"user", "assistant"}
+            or not isinstance(message.get("content"), str)
+            for message in messages
+        ):
+            raise TypeError("La conversación debe devolver mensajes válidos")
+        return {
+            "id": conversation_id,
+            "title": title,
+            "messages": messages,
+        }
 
     def music_player_state(self) -> dict[str, object]:
         """Obtiene el estado tipado que consume la interfaz del reproductor."""
@@ -261,21 +388,77 @@ class ChatRouter:
 
     def _dispatch_music_command(
         self,
-        texto: str,
+        texto: str | MusicCommand,
         mostrar: Callable[[str], None],
     ) -> ModuleResponse | None:
         from modules.music_module.music_commands import (
+            MusicCommand,
+            interpret_compound_music_commands,
             interpret_music_text,
             parse_music_command,
         )
 
-        command = (
-            parse_music_command(texto)
-            if texto.lstrip().startswith("/")
-            else interpret_music_text(texto)
-        )
+        if isinstance(texto, MusicCommand):
+            command = texto
+        else:
+            compound_commands = interpret_compound_music_commands(texto)
+            if compound_commands is not None:
+                last_response: ModuleResponse | None = None
+                playback_requested = False
+                for music_command in compound_commands:
+                    if (
+                        playback_requested
+                        and music_command.action == "play"
+                    ):
+                        music_command = replace(
+                            music_command,
+                            action="queue",
+                        )
+                    response = self._dispatch_music_command(
+                        music_command,
+                        mostrar,
+                    )
+                    if response is None:
+                        response_text = (
+                            "No pude completar la orden "
+                            f"«{music_command.action}»; detuve las siguientes."
+                        )
+                        mostrar(response_text)
+                        return ModuleResponse({"text": response_text})
+                    last_response = response
+                    if (
+                        response.payload.get("requires_user_input") is True
+                        or response.payload.get("confirmation_required") is True
+                    ):
+                        return response
+                    if music_command.action in {
+                        "play",
+                        "play_personalized",
+                        "play_artist",
+                        "queue",
+                        "play_next",
+                        "playlist_play",
+                    }:
+                        playback_requested = True
+                if last_response is None:
+                    raise RuntimeError(
+                        "La secuencia musical no produjo ninguna respuesta."
+                    )
+                return last_response
+            if texto.lstrip().startswith("/"):
+                command = parse_music_command(texto)
+            else:
+                command = interpret_music_text(texto)
         if command is None:
             return None
+        if command.action == "settings_help":
+            response_text = (
+                "Los valores de mezcla y sesión se consultan y configuran en "
+                "«Ajustes de música»; el chat no los cambia. No cambié ningún "
+                "valor."
+            )
+            mostrar(response_text)
+            return ModuleResponse({"text": response_text})
         if (
             command.action == "favorite_toggle"
             and self._core.is_module_active("musica") is True
@@ -367,7 +550,29 @@ class ChatRouter:
             response_text = self._require_text(response, "música")
             mostrar(response_text)
             return ModuleResponse({"text": response_text})
-        notified_by_player = False
+        if command.action in ("playlist_add", "playlist_remove") and (
+            not command.argument or not command.name
+        ):
+            operation = (
+                "agregar" if command.action == "playlist_add" else "quitar"
+            )
+            if not command.argument and not command.name:
+                details = "qué canción y a cuál playlist"
+            elif not command.argument:
+                details = "qué canción"
+            else:
+                details = "de cuál playlist"
+            response_text = (
+                f"Dime {details} quieres {operation}. "
+                "Por ejemplo: «Agrega Yellow a mi playlist Favoritos»."
+                if command.action == "playlist_add"
+                else f"Dime {details} quieres {operation}."
+            )
+            mostrar(response_text)
+            return ModuleResponse(
+                {"text": response_text, "requires_user_input": True}
+            )
+        response: ModuleResponse | None = None
         if command.action in ("music_block", "music_unblock"):
             action = (
                 "block"
@@ -446,14 +651,12 @@ class ChatRouter:
                 ModuleRequest("skip"),
             )
             response_text = self._require_text(response, "música")
-            notified_by_player = True
         elif command.action in ("previous", "replay"):
             response = self._core.dispatch(
                 "musica",
                 ModuleRequest(command.action),
             )
             response_text = self._require_text(response, "música")
-            notified_by_player = True
         elif command.action == "repeat":
             if command.argument in ("on", "off"):
                 response = self._core.dispatch(
@@ -498,7 +701,6 @@ class ChatRouter:
                 ModuleRequest(command.action),
             )
             response_text = self._require_text(response, "música")
-            notified_by_player = True
         elif command.action == "queue_list":
             response = self._core.dispatch(
                 "musica",
@@ -507,7 +709,22 @@ class ChatRouter:
             response_text = self._require_text(response, "música")
             if self._music_queue_requested is not None:
                 self._music_queue_requested()
-                notified_by_player = True
+        elif command.action == "player_show":
+            if self._music_player_requested is None:
+                response_text = (
+                    "El reproductor gráfico no está conectado con la aplicación."
+                )
+            else:
+                self._music_player_requested()
+                response_text = "Abriendo el reproductor de música."
+        elif command.action == "player_hide":
+            if self._music_player_hidden is None:
+                response_text = (
+                    "El reproductor gráfico no está conectado con la aplicación."
+                )
+            else:
+                self._music_player_hidden()
+                response_text = "Ocultando el reproductor de música."
         elif command.action == "queue_move":
             positions = command.argument.split()
             if len(positions) != 2 or not all(
@@ -569,7 +786,6 @@ class ChatRouter:
                 ModuleRequest("play_next", payload),
             )
             response_text = self._require_text(response, "música")
-            notified_by_player = True
         elif command.action == "track_feedback":
             details = command.argument.split(" -- ", 2)
             if len(details) != 3 or not details[0].strip():
@@ -594,9 +810,6 @@ class ChatRouter:
                 ModuleRequest("play_personalized"),
             )
             response_text = self._require_text(response, "música")
-            notified_by_player = (
-                response.payload.get("requires_user_input") is not True
-            )
         elif command.action == "unsupported":
             response = self._core.dispatch(
                 "musica",
@@ -612,6 +825,20 @@ class ChatRouter:
                 payload: dict[str, object] = {
                     "source": command.argument,
                 }
+                source_url = urlsplit(command.argument.strip())
+                is_direct_video = (
+                    source_url.scheme.casefold() in {"http", "https"}
+                    and not _is_playlist_url(command.argument)
+                )
+                if (
+                    command.action == "play"
+                    and command.mode != "taste"
+                    and (
+                        _LONGFORM_REQUEST.search(command.argument) is None
+                        or is_direct_video
+                    )
+                ):
+                    payload["single_track"] = True
                 if command.mode != "taste" or _allows_longform_playback(
                     command.argument
                 ):
@@ -631,7 +858,6 @@ class ChatRouter:
                     ),
                 )
                 response_text = self._require_text(response, "música")
-                notified_by_player = True
         elif command.action == "play_artist":
             if not command.argument:
                 response_text = "Uso: /artist <nombre del artista>"
@@ -648,17 +874,43 @@ class ChatRouter:
                     ),
                 )
                 response_text = self._require_text(response, "música")
-                notified_by_player = True
         elif command.action == "playlist_create":
             response = self._core.dispatch(
                 "musica",
                 ModuleRequest("playlist_create", {"name": command.name}),
             )
             response_text = self._require_text(response, "música")
+        elif command.action == "playlist_delete":
+            response = self._core.dispatch(
+                "musica",
+                ModuleRequest("playlist_delete", {"name": command.name}),
+            )
+            response_text = self._require_text(response, "música")
+        elif command.action == "playlist_rename":
+            response = self._core.dispatch(
+                "musica",
+                ModuleRequest(
+                    "playlist_rename",
+                    {
+                        "name": command.name,
+                        "new_name": command.argument,
+                    },
+                ),
+            )
+            response_text = self._require_text(response, "música")
         elif command.action == "playlist_list":
             response = self._core.dispatch(
                 "musica",
                 ModuleRequest("playlist_list"),
+            )
+            response_text = self._require_text(response, "música")
+        elif command.action == "playlist_show":
+            response = self._core.dispatch(
+                "musica",
+                ModuleRequest(
+                    "playlist_show",
+                    {"name": command.name},
+                ),
             )
             response_text = self._require_text(response, "música")
         elif command.action == "playlist_import":
@@ -696,7 +948,15 @@ class ChatRouter:
                 ),
             )
             response_text = self._require_text(response, "música")
-            notified_by_player = True
+        elif command.action == "recommendations_toggle":
+            response = self._core.dispatch(
+                "musica",
+                ModuleRequest(
+                    "music_recommendations_set",
+                    {"enabled": command.mode == "on"},
+                ),
+            )
+            response_text = self._require_text(response, "música")
         elif command.action in (
             "profile_list",
             "profile_current",
@@ -775,11 +1035,30 @@ class ChatRouter:
                 ),
             )
             response_text = self._require_text(response, "música")
+        elif command.action == "history_clear":
+            response = self._core.dispatch(
+                "musica",
+                ModuleRequest(
+                    "history_clear",
+                    {"confirmed": command.mode == "confirmed"},
+                ),
+            )
+            response_text = self._require_text(response, "música")
+        elif command.action == "listening_metrics":
+            response = self._core.dispatch(
+                "musica",
+                ModuleRequest("listening_metrics"),
+            )
+            response_text = self._require_text(response, "música")
         else:
             raise ValueError(f"Comando musical no soportado: {command.action}")
-        if not notified_by_player:
-            mostrar(response_text)
-        return ModuleResponse({"text": response_text})
+        mostrar(response_text)
+        response_payload: dict[str, object] = {"text": response_text}
+        if response is not None:
+            for flag in ("requires_user_input", "confirmation_required"):
+                if response.payload.get(flag) is True:
+                    response_payload[flag] = True
+        return ModuleResponse(response_payload)
 
     def _handle_ai_event(
         self,
@@ -832,14 +1111,24 @@ class ChatRouter:
                         ModuleRequest("play_personalized"),
                     )
                     response_text = self._require_text(response, "música")
-                    if response.payload.get("requires_user_input") is True:
-                        mostrar(response_text)
+                    mostrar(response_text)
                     return
             enqueue_payload: dict[str, object] = {
                 "source": query,
             }
             if is_specific_song:
                 enqueue_payload["use_preferences"] = False
+            is_single_track = (
+                event.payload.get("single_track") is True
+                or (is_specific_song and not artist_search)
+                or (
+                    urlsplit(query.strip()).scheme.casefold()
+                    in {"http", "https"}
+                    and not _is_playlist_url(query)
+                )
+            )
+            if is_single_track:
+                enqueue_payload["single_track"] = True
             if (
                 not artist_search
                 and not _is_playlist_url(requested_text or query)
@@ -856,7 +1145,7 @@ class ChatRouter:
                 "musica",
                 ModuleRequest("enqueue", enqueue_payload),
             )
-            self._require_text(response, "música")
+            mostrar(self._require_text(response, "música"))
             return
 
         music_actions = {
@@ -869,7 +1158,7 @@ class ChatRouter:
                 "musica",
                 ModuleRequest(music_actions[event.name]),
             )
-            self._require_text(response, "música")
+            mostrar(self._require_text(response, "música"))
             return
 
         if event.name == "music.volume":

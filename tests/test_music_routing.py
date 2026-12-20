@@ -19,6 +19,85 @@ from modules.music_module.music_commands import (
 
 
 class MusicRoutingTests(unittest.TestCase):
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={"message": {"content": '{"command":""}'}},
+    )
+    def test_music_settings_requests_do_not_dispatch_music_mutations(
+        self,
+        _chat_ollama: Mock,
+    ) -> None:
+        prompts = (
+            "cambia el valor de mezcla a 20%",
+            "cambia el valor de mezcla a 150%",
+            "pon la mezcla en 12",
+            "pon la mezcla en 10",
+            "configura la sesión a 7 horas",
+            "configura la sesión a 5 horas",
+            "cambia la duración de la sesión a 4 canciones",
+            "cambia la duración de la sesión a 3 canciones",
+            "aumenta la mezcla en 2 puntos",
+            "aumenta la mezcla en 15 puntos",
+            "pon la variedad de la mezcla en 120%",
+            "pon la variedad de la mezcla en 100%",
+            "abre los ajustes de música",
+            "¿dónde cambio la mezcla?",
+            "pon la variedad de la mezcla al máximo",
+            "desactiva la mezcla",
+            "activa la mezcla automática",
+            "cambia la proporción de canciones nuevas",
+            "cambia los ajustes de música desde aquí",
+            "¿puedo cambiar la mezcla desde el chat?",
+            "cambia los valores de sesión",
+            "restablece los ajustes de música",
+            "muéstrame los ajustes de música actuales",
+            "¿qué valores de mezcla tengo?",
+            "aumenta la cantidad de canciones nuevas en la mezcla",
+            "mezcla 50/50 entre favoritas y nuevas",
+            "sube la mezcla",
+            "baja la mezcla",
+            "pon la sesión en modo infinito",
+            "limita la sesión a 1 hora",
+        )
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                core = Mock()
+                messages: list[str] = []
+
+                response = ChatRouter(core).enviar(prompt, messages.append)
+
+                core.dispatch.assert_not_called()
+                self.assertIn("Ajustes de música", response.payload["text"])
+                self.assertIn("No cambié", response.payload["text"])
+                self.assertEqual(messages, [response.payload["text"]])
+
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={
+            "message": {
+                "content": (
+                    '{"command":"/play música de Shakira y Rosalía"}'
+                )
+            }
+        },
+    )
+    def test_playback_mix_is_not_redirected_to_music_settings(
+        self,
+        _chat_ollama: Mock,
+    ) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse({"text": "Buscando."})
+        messages: list[str] = []
+
+        ChatRouter(core).enviar(
+            "pon una mezcla de Shakira y Rosalía",
+            messages.append,
+        )
+
+        self.assertEqual(core.dispatch.call_args.args[0], "musica")
+        self.assertEqual(core.dispatch.call_args.args[1].action, "enqueue")
+        self.assertEqual(messages, ["Buscando."])
+
     def test_silence_phrase_pauses_active_music_without_touching_queue(self) -> None:
         core = Mock()
         core.is_module_active.return_value = True
@@ -76,20 +155,240 @@ class MusicRoutingTests(unittest.TestCase):
             ModuleRequest("chat", {"text": "cállate"}),
         )
 
-    def test_personalized_natural_language_stays_inside_music_module(self) -> None:
+    def test_music_player_explanation_routes_to_chat(self) -> None:
         core = Mock()
         core.dispatch.return_value = ModuleResponse(
-            {"text": "Buscando música para ti."}
+            {"text": "Te explico cómo funciona el reproductor."}
+        )
+        prompt = "dime en 5 lineas como funciona tu reproductor de musica"
+        messages: list[str] = []
+
+        response = ChatRouter(core).enviar(prompt, messages.append)
+
+        self.assertEqual(core.dispatch.call_args.args[0], "ia")
+        self.assertEqual(
+            core.dispatch.call_args.args[1],
+            ModuleRequest("chat", {"text": prompt}),
+        )
+        self.assertEqual(
+            response.payload["text"],
+            "Te explico cómo funciona el reproductor.",
+        )
+        self.assertEqual(messages, [])
+
+    def test_compound_play_and_enqueue_request_dispatches_in_order(self) -> None:
+        core = Mock()
+        core.dispatch.side_effect = [
+            ModuleResponse({"text": "Buscando Coqueta."}),
+            ModuleResponse({"text": "Añadida Too Sweet a la cola."}),
+        ]
+        prompt = "coloca coqueta de bochi de rock y pon en cola to sweet"
+
+        ChatRouter(core).enviar(prompt, Mock())
+
+        self.assertEqual(
+            [call.args[1] for call in core.dispatch.call_args_list],
+            [
+                ModuleRequest(
+                    "enqueue",
+                    {
+                        "source": "coqueta de bochi de rock",
+                        "single_track": True,
+                        "allow_longform": True,
+                        "interrupt_current": True,
+                    },
+                ),
+                ModuleRequest(
+                    "enqueue",
+                    {"source": "to sweet", "allow_longform": True},
+                ),
+            ],
+        )
+
+    def test_compound_queue_after_play_keeps_the_requested_song_order(self) -> None:
+        core = Mock()
+        core.dispatch.side_effect = [
+            ModuleResponse({"text": "Buscando Too Sweet."}),
+            ModuleResponse({"text": "Añadida Coqueta a la cola."}),
+        ]
+
+        ChatRouter(core).enviar(
+            "reproduce to sweet y añade en cola a coqueta de bochi de rock",
+            Mock(),
+        )
+
+        self.assertEqual(
+            [call.args[1] for call in core.dispatch.call_args_list],
+            [
+                ModuleRequest(
+                    "enqueue",
+                    {
+                        "source": "to sweet",
+                        "single_track": True,
+                        "allow_longform": True,
+                        "interrupt_current": True,
+                    },
+                ),
+                ModuleRequest(
+                    "enqueue",
+                    {
+                        "source": "coqueta de bochi de rock",
+                        "allow_longform": True,
+                    },
+                ),
+            ],
+        )
+
+    def test_compound_play_requests_append_after_the_first_track(self) -> None:
+        core = Mock()
+        core.dispatch.side_effect = [
+            ModuleResponse({"text": "Buscando Too Sweet."}),
+            ModuleResponse({"text": "Añadida Coqueta a la cola."}),
+        ]
+
+        ChatRouter(core).enviar(
+            "reproduce Too Sweet y reproduce Coqueta",
+            Mock(),
+        )
+
+        self.assertEqual(
+            [call.args[1] for call in core.dispatch.call_args_list],
+            [
+                ModuleRequest(
+                    "enqueue",
+                    {
+                        "source": "Too Sweet",
+                        "single_track": True,
+                        "allow_longform": True,
+                        "interrupt_current": True,
+                    },
+                ),
+                ModuleRequest(
+                    "enqueue",
+                    {"source": "Coqueta", "allow_longform": True},
+                ),
+            ],
+        )
+
+    def test_compound_stops_when_a_command_requires_user_input(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse(
+            {
+                "text": "¿Qué canción o género te gustaría escuchar?",
+                "requires_user_input": True,
+            }
         )
         messages: list[str] = []
 
-        ChatRouter(core).enviar("Thania, pon música.", messages.append)
+        ChatRouter(core).enviar(
+            "pon música y pausa la música",
+            messages.append,
+        )
 
         core.dispatch.assert_called_once_with(
             "musica",
             ModuleRequest("play_personalized"),
         )
-        self.assertEqual(messages, [])
+        self.assertEqual(
+            messages,
+            ["¿Qué canción o género te gustaría escuchar?"],
+        )
+
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={
+            "message": {
+                "content": (
+                    '{"commands":["/music recommendations off",'
+                    '"/music profile use Richar"]}'
+                )
+            }
+        },
+    )
+    def test_compound_music_settings_dispatch_in_order(
+        self,
+        _chat_ollama: Mock,
+    ) -> None:
+        core = Mock()
+        core.dispatch.side_effect = [
+            ModuleResponse({"text": "Recomendaciones desactivadas."}),
+            ModuleResponse({"text": "Perfil Richar activo."}),
+        ]
+        messages: list[str] = []
+
+        response = ChatRouter(core).enviar(
+            "desactiva recomendaciones y usa perfil Richar",
+            messages.append,
+        )
+
+        self.assertEqual(
+            [call.args[1] for call in core.dispatch.call_args_list],
+            [
+                ModuleRequest(
+                    "music_recommendations_set",
+                    {"enabled": False},
+                ),
+                ModuleRequest("profile_use", {"name": "Richar"}),
+            ],
+        )
+        self.assertEqual(
+            response.payload["text"],
+            "Perfil Richar activo.",
+        )
+        self.assertEqual(
+            messages,
+            [
+                "Recomendaciones desactivadas.",
+                "Perfil Richar activo.",
+            ],
+        )
+
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={
+            "message": {
+                "content": (
+                    '{"commands":["/music recommendations off",'
+                    '"/music profile use Richar"]}'
+                )
+            }
+        },
+    )
+    def test_compound_music_dispatch_stops_after_first_failure(
+        self,
+        _chat_ollama: Mock,
+    ) -> None:
+        core = Mock()
+        core.dispatch.side_effect = RuntimeError("dispatch failed")
+
+        with self.assertRaisesRegex(RuntimeError, "dispatch failed"):
+            ChatRouter(core).enviar(
+                "desactiva recomendaciones y usa perfil Richar",
+                Mock(),
+            )
+
+        core.dispatch.assert_called_once()
+
+    def test_personalized_natural_language_stays_inside_music_module(self) -> None:
+        for prompt in (
+            "Thania, pon música.",
+            "Thania, pon música según mis gustos.",
+            "Thania, reproduce muisca.",
+        ):
+            with self.subTest(prompt=prompt):
+                core = Mock()
+                core.dispatch.return_value = ModuleResponse(
+                    {"text": "Buscando música para ti."}
+                )
+                messages: list[str] = []
+
+                ChatRouter(core).enviar(prompt, messages.append)
+
+                core.dispatch.assert_called_once_with(
+                    "musica",
+                    ModuleRequest("play_personalized"),
+                )
+                self.assertEqual(messages, ["Buscando música para ti."])
 
     def test_context_music_request_uses_saved_taste_without_chat_routing(self) -> None:
         core = Mock()
@@ -112,7 +411,7 @@ class MusicRoutingTests(unittest.TestCase):
                 },
             ),
         )
-        self.assertEqual(messages, [])
+        self.assertEqual(messages, ["Buscando."])
 
     def test_unavailable_music_scheduling_is_reported_by_music_module(self) -> None:
         core = Mock()
@@ -273,6 +572,26 @@ class MusicRoutingTests(unittest.TestCase):
         )
         self.assertEqual(messages, ["Listo, anotado."])
 
+    def test_positive_comment_about_current_song_cannot_control_playback(self) -> None:
+        core = Mock()
+        core.is_module_active.return_value = True
+        core.dispatch.return_value = ModuleResponse(
+            {"handled": True, "text": "Anotado."}
+        )
+        messages: list[str] = []
+
+        ChatRouter(core).enviar("me gustaba la canción", messages.append)
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest(
+                "music_feedback_reply",
+                {"response": "like"},
+            ),
+            log_request=False,
+        )
+        self.assertEqual(messages, ["Anotado."])
+
     def test_confirmed_feedback_reply_is_saved_when_an_ordinary_yes_is_used(self) -> None:
         core = Mock()
         core.is_module_active.return_value = True
@@ -387,7 +706,7 @@ class MusicRoutingTests(unittest.TestCase):
         )
         self.assertEqual(messages, [])
 
-    def test_chat_music_control_uses_player_notice_without_echo(self) -> None:
+    def test_chat_music_control_confirms_the_action_in_chat(self) -> None:
         core = Mock()
         core.dispatch.return_value = ModuleResponse({"text": "Pausando."})
         router = ChatRouter(core)
@@ -400,7 +719,35 @@ class MusicRoutingTests(unittest.TestCase):
             ModuleRequest("pause"),
         )
         self.assertEqual(response.payload["text"], "Pausando.")
-        self.assertEqual(messages, [])
+        self.assertEqual(messages, ["Pausando."])
+
+    def test_current_song_favorite_phrase_uses_the_music_module(self) -> None:
+        core = Mock()
+        core.is_module_active.return_value = True
+        favorite_response = "«Penthouse» añadida a favoritos."
+        core.dispatch.side_effect = [
+            ModuleResponse({"handled": False}),
+            ModuleResponse({"text": favorite_response}),
+        ]
+        messages: list[str] = []
+
+        response = ChatRouter(core).enviar(
+            "me gusta la cancion que esta sonando",
+            messages.append,
+        )
+
+        self.assertEqual(
+            [call.args[1] for call in core.dispatch.call_args_list],
+            [
+                ModuleRequest(
+                    "music_feedback_reply",
+                    {"response": "like"},
+                ),
+                ModuleRequest("favorite_toggle"),
+            ],
+        )
+        self.assertEqual(response.payload["text"], favorite_response)
+        self.assertEqual(messages, [favorite_response])
 
     def test_chat_repeat_command_routes_requested_mode(self) -> None:
         core = Mock()
@@ -480,6 +827,24 @@ class MusicRoutingTests(unittest.TestCase):
         )
         self.assertEqual(messages, ["Historial de reproducciones:\n- Canción"])
 
+    def test_history_clear_and_listening_metrics_route_to_music(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse({"text": "Operación musical."})
+        router = ChatRouter(core)
+
+        router.enviar("/music history clear", Mock())
+        router.enviar("/music history clear confirm", Mock())
+        router.enviar("/music metrics", Mock())
+
+        self.assertEqual(
+            [call.args[1] for call in core.dispatch.call_args_list],
+            [
+                ModuleRequest("history_clear", {"confirmed": False}),
+                ModuleRequest("history_clear", {"confirmed": True}),
+                ModuleRequest("listening_metrics"),
+            ],
+        )
+
     def test_chat_repeat_playlist_routes_the_extended_repeat_mode(self) -> None:
         core = Mock()
         core.dispatch.return_value = ModuleResponse({"text": "Repetición activa."})
@@ -511,7 +876,7 @@ class MusicRoutingTests(unittest.TestCase):
                 },
             ),
         )
-        self.assertEqual(messages, [])
+        self.assertEqual(messages, ["Buscando."])
 
     def test_reproduce_title_request_does_not_fall_through_to_chat_ai(self) -> None:
         core = Mock()
@@ -527,12 +892,13 @@ class MusicRoutingTests(unittest.TestCase):
                 "enqueue",
                 {
                     "source": "back to friend",
+                    "single_track": True,
                     "allow_longform": True,
                     "interrupt_current": True,
                 },
             ),
         )
-        self.assertEqual(messages, [])
+        self.assertEqual(messages, ["Buscando."])
 
     def test_search_title_request_is_sent_to_music_for_autoplay(self) -> None:
         core = Mock()
@@ -547,6 +913,7 @@ class MusicRoutingTests(unittest.TestCase):
                 "enqueue",
                 {
                     "source": "Too Sweet",
+                    "single_track": True,
                     "allow_longform": True,
                     "interrupt_current": True,
                 },
@@ -587,6 +954,28 @@ class MusicRoutingTests(unittest.TestCase):
             ],
         )
 
+    def test_colocame_en_cola_is_acknowledged_and_never_replaces_current(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse({"text": "Buscando."})
+        show_message = Mock()
+
+        ChatRouter(core).enviar(
+            "colocame en cola venezia de los hombres g",
+            show_message,
+        )
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest(
+                "enqueue",
+                {
+                    "source": "venezia de los hombres g",
+                    "allow_longform": True,
+                },
+            ),
+        )
+        show_message.assert_called_once_with("Buscando.")
+
     def test_natural_language_shuffle_and_playlist_commands_are_routed(self) -> None:
         core = Mock()
         core.dispatch.return_value = ModuleResponse({"text": "Listo."})
@@ -615,6 +1004,44 @@ class MusicRoutingTests(unittest.TestCase):
             ],
         )
 
+    def test_common_saved_playlist_phrases_are_routed_to_playlist_actions(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse({"text": "Listo."})
+        router = ChatRouter(core)
+
+        router.enviar("Reproduce la playlist Música", Mock())
+        router.enviar("Reproduce Playrich", Mock())
+        router.enviar("Muéstrame las playlists", Mock())
+
+        self.assertEqual(
+            core.dispatch.call_args_list,
+            [
+                unittest.mock.call(
+                    "musica",
+                    ModuleRequest(
+                        "playlist_play",
+                        {"name": "Música", "shuffle": False},
+                    ),
+                ),
+                unittest.mock.call(
+                    "musica",
+                    ModuleRequest(
+                        "enqueue",
+                        {
+                            "source": "Playrich",
+                            "single_track": True,
+                            "allow_longform": True,
+                            "interrupt_current": True,
+                        },
+                    ),
+                ),
+                unittest.mock.call(
+                    "musica",
+                    ModuleRequest("playlist_list"),
+                ),
+            ],
+        )
+
     def test_natural_language_playlist_removal_is_routed(self) -> None:
         core = Mock()
         core.dispatch.return_value = ModuleResponse({"text": "Quitada."})
@@ -630,6 +1057,53 @@ class MusicRoutingTests(unittest.TestCase):
                 "playlist_remove",
                 {"name": "Favoritos", "query": "Yellow"},
             ),
+        )
+
+    def test_playlist_delete_command_is_routed(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse({"text": "Eliminada."})
+
+        ChatRouter(core).enviar("/playlist delete Música Favorita", Mock())
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest(
+                "playlist_delete",
+                {"name": "Música Favorita"},
+            ),
+        )
+
+    def test_playlist_rename_command_is_routed(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse({"text": "Renombrada."})
+
+        ChatRouter(core).enviar(
+            "/playlist rename Música -- Música Favorita",
+            Mock(),
+        )
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest(
+                "playlist_rename",
+                {"name": "Música", "new_name": "Música Favorita"},
+            ),
+        )
+
+    def test_natural_language_playlist_contents_are_routed(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse(
+            {"text": "Canciones en la playlist."}
+        )
+
+        ChatRouter(core).enviar(
+            "Muestra la lista de canciones en la playlist",
+            Mock(),
+        )
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest("playlist_show", {"name": ""}),
         )
 
     def test_youtube_playlist_import_is_routed_without_playback(self) -> None:
@@ -706,7 +1180,7 @@ class MusicRoutingTests(unittest.TestCase):
             ],
         )
 
-    def test_chat_music_enqueue_uses_player_notice_without_echo(self) -> None:
+    def test_chat_music_enqueue_confirms_the_action_in_chat(self) -> None:
         core = Mock()
         core.dispatch.return_value = ModuleResponse({"text": "Buscando."})
         router = ChatRouter(core)
@@ -720,13 +1194,50 @@ class MusicRoutingTests(unittest.TestCase):
                 "enqueue",
                 {
                     "source": "Odoriko",
+                    "single_track": True,
                     "allow_longform": True,
                     "interrupt_current": True,
                 },
             ),
         )
         self.assertEqual(response.payload["text"], "Buscando.")
-        self.assertEqual(messages, [])
+        self.assertEqual(messages, ["Buscando."])
+
+    def test_incomplete_playlist_add_prompts_for_missing_song_and_playlist(self) -> None:
+        core = Mock()
+        messages: list[str] = []
+
+        response = ChatRouter(core).enviar(
+            "agrega musica a la playlist",
+            messages.append,
+        )
+
+        self.assertEqual(core.dispatch.call_count, 0)
+        self.assertEqual(
+            response.payload["text"],
+            "Dime qué canción y a cuál playlist quieres agregar. "
+            "Por ejemplo: «Agrega Yellow a mi playlist Favoritos».",
+        )
+        self.assertEqual(messages, [response.payload["text"]])
+
+    def test_colocame_la_cancion_routes_only_the_named_song(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse({"text": "Buscando."})
+
+        ChatRouter(core).enviar("colocame la cancion Too Sweet", Mock())
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest(
+                "enqueue",
+                {
+                    "source": "Too Sweet",
+                    "single_track": True,
+                    "allow_longform": True,
+                    "interrupt_current": True,
+                },
+            ),
+        )
 
     def test_named_song_request_authorizes_longform_playback(self) -> None:
         core = Mock()
@@ -753,6 +1264,7 @@ class MusicRoutingTests(unittest.TestCase):
                 {
                     "source": "Canción solicitada",
                     "use_preferences": False,
+                    "single_track": True,
                     "interrupt_current": True,
                     "allow_longform": True,
                 },
@@ -792,6 +1304,7 @@ class MusicRoutingTests(unittest.TestCase):
                 "enqueue",
                 {
                     "source": "https://youtu.be/video-id",
+                    "single_track": True,
                     "interrupt_current": True,
                     "allow_longform": True,
                 },
@@ -825,6 +1338,7 @@ class MusicRoutingTests(unittest.TestCase):
                 "enqueue",
                 {
                     "source": "https://youtube.com/watch?v=video-id",
+                    "single_track": True,
                     "interrupt_current": True,
                     "allow_longform": True,
                 },
@@ -989,6 +1503,32 @@ class MusicRoutingTests(unittest.TestCase):
             ModuleRequest("profile_list"),
         )
 
+    @patch(
+        "modules.IA_module.ollama_server.chat_ollama",
+        return_value={"message": {"content": '{"command":"/favorites"}'}},
+    )
+    def test_misspelled_natural_music_command_routes_to_its_feature(
+        self,
+        chat_ollama: Mock,
+    ) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse(
+            {"text": "Canciones favoritas."}
+        )
+        messages: list[str] = []
+
+        ChatRouter(core).enviar(
+            "porfa muestrame mis favorittos",
+            messages.append,
+        )
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest("favorite_list"),
+        )
+        self.assertEqual(messages, ["Canciones favoritas."])
+        chat_ollama.assert_called_once()
+
     def test_natural_music_taste_question_routes_to_saved_preferences(self) -> None:
         core = Mock()
         core.dispatch.return_value = ModuleResponse(
@@ -1049,9 +1589,12 @@ class MusicRoutingTests(unittest.TestCase):
             "musica",
             ModuleRequest("play_personalized"),
         )
-        self.assertEqual(messages, [])
+        self.assertEqual(
+            messages,
+            ["Preparando una mezcla personalizada para ti."],
+        )
 
-    def test_queue_command_opens_queue_without_printing_it_in_chat(self) -> None:
+    def test_queue_command_opens_queue_and_confirms_it_in_chat(self) -> None:
         core = Mock()
         core.dispatch.return_value = ModuleResponse(
             {"text": "Cola de música:\n- Canción"}
@@ -1068,7 +1611,146 @@ class MusicRoutingTests(unittest.TestCase):
             ModuleRequest("queue_list"),
         )
         open_queue.assert_called_once_with()
-        self.assertEqual(messages, [])
+        self.assertEqual(messages, ["Cola de música:\n- Canción"])
+
+    def test_natural_queue_open_request_opens_queue_and_confirms_it(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse(
+            {"text": "Cola de música:\n- Canción"}
+        )
+        open_queue = Mock()
+        router = ChatRouter(core)
+        router.set_music_queue_requested_callback(open_queue)
+        messages: list[str] = []
+
+        router.enviar("abre la cola de canciones", messages.append)
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest("queue_list"),
+        )
+        open_queue.assert_called_once_with()
+        self.assertEqual(messages, ["Cola de música:\n- Canción"])
+
+    def test_compound_personalized_play_then_open_player(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse(
+            {"text": "Preparando una mezcla personalizada para ti."}
+        )
+        open_player = Mock()
+        router = ChatRouter(core)
+        router.set_music_player_requested_callback(open_player)
+        messages: list[str] = []
+
+        router.enviar(
+            "reproduce música y abre el reproductor de música",
+            messages.append,
+        )
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest("play_personalized"),
+        )
+        open_player.assert_called_once_with()
+        self.assertEqual(
+            messages,
+            [
+                "Preparando una mezcla personalizada para ti.",
+                "Abriendo el reproductor de música.",
+            ],
+        )
+
+    def test_compound_resume_without_article_then_open_player(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse(
+            {"text": "Continuando la música."}
+        )
+        open_player = Mock()
+        router = ChatRouter(core)
+        router.set_music_player_requested_callback(open_player)
+        messages: list[str] = []
+
+        router.enviar(
+            "sigue reproduciendo musica y abre el reproductor",
+            messages.append,
+        )
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest("resume"),
+        )
+        open_player.assert_called_once_with()
+        self.assertEqual(
+            messages,
+            [
+                "Continuando la música.",
+                "Abriendo el reproductor de música.",
+            ],
+        )
+
+    def test_slash_play_then_hide_player_dispatches_in_order(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse({"text": "Buscando pop."})
+        hide_player = Mock()
+        router = ChatRouter(core)
+        router.set_music_player_hidden_callback(hide_player)
+        messages: list[str] = []
+
+        router.enviar("/play pop; /player hide", messages.append)
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest(
+                "enqueue",
+                {
+                    "source": "pop",
+                    "single_track": True,
+                    "allow_longform": True,
+                    "interrupt_current": True,
+                },
+            ),
+        )
+        hide_player.assert_called_once_with()
+        self.assertEqual(
+            messages,
+            ["Buscando pop.", "Ocultando el reproductor de música."],
+        )
+
+    def test_natural_song_request_then_hide_player_runs_both_actions(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse(
+            {"text": "Buscando Ofelia de Taylor Sweet."}
+        )
+        hide_player = Mock()
+        router = ChatRouter(core)
+        router.set_music_player_hidden_callback(hide_player)
+        messages: list[str] = []
+
+        router.enviar(
+            "reproduce ofelia de taylor sweet y cierra el reproductor de musica",
+            messages.append,
+        )
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest(
+                "enqueue",
+                {
+                    "source": "ofelia de taylor sweet",
+                    "single_track": True,
+                    "allow_longform": True,
+                    "interrupt_current": True,
+                },
+            ),
+        )
+        hide_player.assert_called_once_with()
+        self.assertEqual(
+            messages,
+            [
+                "Buscando Ofelia de Taylor Sweet.",
+                "Ocultando el reproductor de música.",
+            ],
+        )
 
     def test_recommendations_command_uses_music_module_without_autoplay(self) -> None:
         core = Mock()
@@ -1086,7 +1768,65 @@ class MusicRoutingTests(unittest.TestCase):
         self.assertEqual(response.payload["text"], "Sugerencias basadas en el perfil.")
         self.assertEqual(messages, ["Sugerencias basadas en el perfil."])
 
-    def test_ai_music_events_use_player_notices_without_echo(self) -> None:
+    def test_chat_can_disable_recommendations_for_the_active_profile(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse(
+            {"text": "No recomendaré música en este perfil."}
+        )
+        messages: list[str] = []
+
+        ChatRouter(core).enviar("no me recomiendes música", messages.append)
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest(
+                "music_recommendations_set",
+                {"enabled": False},
+            ),
+        )
+        self.assertEqual(
+            messages,
+            ["No recomendaré música en este perfil."],
+        )
+
+    def test_chat_stores_a_negative_artist_recommendation_as_profile_block(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse(
+            {"text": "Hecho, no pondré más Carlos Vives."}
+        )
+
+        ChatRouter(core).enviar(
+            "no me recomiendes música de Carlos Vives",
+            Mock(),
+        )
+
+        request = core.dispatch.call_args.args[1]
+        self.assertEqual(request.action, "taste_adjust")
+        self.assertEqual(request.payload["action"], "block")
+        self.assertEqual(request.payload["entity_type"], "artist")
+        self.assertEqual(request.payload["value"], "Carlos Vives")
+        self.assertEqual(request.payload["scope"], "permanent")
+
+    def test_chat_stores_mexican_corridos_dislike_as_profile_genre_block(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse(
+            {"text": "Hecho, evitaré los corridos de México."}
+        )
+
+        ChatRouter(core).enviar(
+            "y los corridos de mexico tampoco me gustan",
+            Mock(),
+        )
+
+        request = core.dispatch.call_args.args[1]
+        self.assertEqual(request.action, "taste_adjust")
+        self.assertEqual(request.payload["action"], "block")
+        self.assertEqual(request.payload["entity_type"], "genre")
+        self.assertEqual(request.payload["value"], "corridos de mexico")
+        self.assertEqual(request.payload["scope"], "permanent")
+        self.assertEqual(request.payload["intensity"], "strong")
+
+    def test_ai_music_events_confirm_the_action_in_chat(self) -> None:
         core = Mock()
         core.dispatch.return_value = ModuleResponse({"text": "Pausando."})
         router = ChatRouter(core)
@@ -1101,9 +1841,9 @@ class MusicRoutingTests(unittest.TestCase):
             "musica",
             ModuleRequest("pause"),
         )
-        self.assertEqual(messages, [])
+        self.assertEqual(messages, ["Pausando."])
 
-    def test_ai_music_enqueue_uses_player_notice_without_echo(self) -> None:
+    def test_ai_music_enqueue_confirms_the_action_in_chat(self) -> None:
         core = Mock()
         core.dispatch.return_value = ModuleResponse({"text": "Buscando."})
         router = ChatRouter(core)
@@ -1129,12 +1869,13 @@ class MusicRoutingTests(unittest.TestCase):
                 {
                     "source": "Odoriko Vaundy",
                     "use_preferences": False,
+                    "single_track": True,
                     "interrupt_current": True,
                     "allow_longform": True,
                 },
             ),
         )
-        self.assertEqual(messages, [])
+        self.assertEqual(messages, ["Buscando."])
 
     def test_ai_lyric_music_search_does_not_force_profile_preferences(self) -> None:
         core = Mock()
@@ -1257,6 +1998,7 @@ class MusicRoutingTests(unittest.TestCase):
                 "Staring Tipling Rock",
                 track="Staring",
                 artist="Tipling Rock",
+                single_track=True,
             ),
         )
         chat_ollama.assert_called_once()
@@ -1349,6 +2091,7 @@ class MusicRoutingTests(unittest.TestCase):
                 "Staring Tipling Rock",
                 track="Staring",
                 artist="Tipling Rock",
+                single_track=True,
             ),
         )
         self.assertEqual(
@@ -1383,6 +2126,7 @@ class MusicRoutingTests(unittest.TestCase):
             MediaIntent(
                 "play_music",
                 "https://media.example/audio?id=1",
+                single_track=True,
             ),
         )
         chat_ollama.assert_not_called()
@@ -1394,6 +2138,7 @@ class MusicRoutingTests(unittest.TestCase):
             MediaIntent(
                 "play_music",
                 "media.example/audio?id=1",
+                single_track=True,
             ),
         )
 

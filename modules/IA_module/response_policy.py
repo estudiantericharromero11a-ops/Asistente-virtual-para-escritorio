@@ -66,6 +66,18 @@ _POLITICAS = {
     ),
 }
 
+_POLITICA_POR_PARTES = PoliticaRespuesta(
+    nivel=NivelRespuesta.DETALLADA,
+    max_caracteres=3000,
+    max_tokens=500,
+    instrucciones=(
+        "La solicitud requiere una entrega extensa. Presenta solo una primera "
+        "parte completa y útil, detente en un límite natural, indica brevemente "
+        "qué seguiría y pregunta si desea continuar. No dejes código ni una "
+        "idea a medias."
+    ),
+)
+
 _PISTAS_BREVES = (
     "en pocas palabras",
     "respuesta corta",
@@ -73,6 +85,29 @@ _PISTAS_BREVES = (
     "resumelo",
     "breve",
     "en una frase",
+)
+
+_PISTAS_POR_PARTES = (
+    "codigo completo",
+    "codigo entero",
+    "todo el codigo",
+    "programa completo",
+    "proyecto completo",
+    "guia completa",
+    "guia larga",
+    "guia extensa",
+    "manual completo",
+    "tutorial completo",
+    "documentacion completa",
+    "historia larga",
+    "historia extensa",
+    "historia completa",
+    "cuento largo",
+    "novela",
+    "saga",
+    "varios capitulos",
+    "todos los capitulos",
+    "de principio a fin",
 )
 
 _PISTAS_EXPLICATIVAS = (
@@ -145,6 +180,9 @@ def graduar_respuesta(mensaje: str) -> PoliticaRespuesta:
 
     if normalizado in _SALUDOS or any(pista in normalizado for pista in _PISTAS_BREVES):
         return _POLITICAS[NivelRespuesta.BREVE]
+
+    if any(pista in normalizado for pista in _PISTAS_POR_PARTES):
+        return _POLITICA_POR_PARTES
 
     complejidad = 0
     if any(pista in normalizado for pista in _PISTAS_EXPLICATIVAS):

@@ -10,6 +10,7 @@ from modules.model_settings import ModelPreferences
 
 if TYPE_CHECKING:
     from modules.IA_module.adapter import IAModule
+    from modules.IA_module.conversation_store import ConversationStore
     from modules.memory_module import MemoryModule
     from modules.music_module.adapter import MusicModule
 
@@ -20,6 +21,7 @@ def register_lazy_modules(
     *,
     music_status_callback: Callable[[str], None],
     music_preferences_provider: Callable[[], list[str]],
+    conversation_store: ConversationStore | None = None,
 ) -> None:
     """Registra fábricas sin importar ni construir módulos funcionales."""
 
@@ -34,6 +36,7 @@ def register_lazy_modules(
         return IAModule(
             model_preferences=model_preferences,
             memory_dispatcher=lambda request: core.dispatch("memoria", request),
+            conversation_store=conversation_store,
         )
 
     def create_music_module() -> MusicModule:

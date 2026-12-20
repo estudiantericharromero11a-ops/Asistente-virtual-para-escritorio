@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import queue
+import re
 import threading
 import tkinter as tk
+import unicodedata
 from collections.abc import Callable, Mapping
+from difflib import SequenceMatcher
 from pathlib import Path
 from tkinter import colorchooser, font as tkfont, messagebox, ttk
 from typing import TYPE_CHECKING
@@ -62,6 +65,59 @@ _OPCIONES_COLOR = (
 )
 
 
+def _accion_visibilidad_reproductor(texto: str) -> str | None:
+    descompuesto = unicodedata.normalize("NFKD", texto.casefold())
+    normalizado = "".join(
+        caracter
+        for caracter in descompuesto
+        if not unicodedata.combining(caracter)
+    )
+    palabras = re.findall(r"[a-z0-9]+", normalizado)
+    if not 2 <= len(palabras) <= 5:
+        return None
+
+    abrir = {"abre", "abrir", "muestra", "mostrar", "ensename"}
+    cerrar = {"cierra", "cerrar", "oculta", "ocultar", "esconde", "esconder"}
+    verbo = palabras[0]
+    if _coincide_orden(verbo, abrir):
+        accion = "show"
+    elif _coincide_orden(verbo, cerrar):
+        accion = "hide"
+    else:
+        accion = None
+    if accion is None:
+        return None
+
+    indice = 1
+    if indice < len(palabras) and palabras[indice] == "el":
+        indice += 1
+    if indice >= len(palabras) or not _coincide_orden(
+        palabras[indice],
+        {"reproductor"},
+    ):
+        return None
+    indice += 1
+    resto = palabras[indice:]
+    if not resto or resto == ["musica"]:
+        return accion
+    if len(resto) == 2 and resto[0] == "de" and _coincide_orden(
+        resto[1],
+        {"musica"},
+    ):
+        return accion
+    return None
+
+
+def _coincide_orden(palabra: str, opciones: set[str]) -> bool:
+    return palabra in opciones or (
+        len(palabra) >= 4
+        and any(
+            SequenceMatcher(None, palabra, opcion).ratio() >= 0.8
+            for opcion in opciones
+        )
+    )
+
+
 class ChatUI:
     """Presenta conversaciones y entrega mensajes mediante callbacks.
 
@@ -76,7 +132,7 @@ class ChatUI:
         al_enviar: Callable[[str, Callable[[str], None]], object],
         titulo: str = "THANIA",
         mensaje_inicial: str = "",
-        nueva_conversacion: Callable[[], str] | None = None,
+        nueva_conversacion: Callable[[], Mapping[str, object]] | None = None,
         detener_generacion: Callable[[], object] | None = None,
         iniciar_generacion: Callable[[], object] | None = None,
         model_preferences: ModelPreferences | None = None,
@@ -90,6 +146,16 @@ class ChatUI:
         ) = None,
         music_library_provider: (
             Callable[[str | None], Mapping[str, object]] | None
+        ) = None,
+        lista_conversaciones: Callable[[], list[dict[str, str]]] | None = None,
+        abrir_conversacion: (
+            Callable[[str], Mapping[str, object]] | None
+        ) = None,
+        borrar_conversacion: (
+            Callable[[str], Mapping[str, object]] | None
+        ) = None,
+        enviar_comando_musica: (
+            Callable[[str, Callable[[str], None]], object] | None
         ) = None,
     ) -> None:
         """Crea la ventana, sus controles y la conversación inicial.
@@ -111,6 +177,10 @@ class ChatUI:
             music_seek_setter: Cambia la posición mediante el enrutador musical.
             music_library_provider: Consulta los elementos para la biblioteca
                 musical del panel de ajustes.
+            lista_conversaciones: Devuelve el historial local para la barra lateral.
+            abrir_conversacion: Activa una conversación guardada por su ID.
+            borrar_conversacion: Elimina una conversación y devuelve el chat activo.
+            enviar_comando_musica: Envía órdenes de controles sin añadirlas al chat.
 
         Returns:
             None.
@@ -118,6 +188,10 @@ class ChatUI:
         self.root = root
         self.al_enviar = al_enviar
         self.nueva_conversacion = nueva_conversacion
+        self.lista_conversaciones = lista_conversaciones
+        self.abrir_conversacion = abrir_conversacion
+        self.borrar_conversacion = borrar_conversacion
+        self.enviar_comando_musica = enviar_comando_musica
         self.detener_generacion = detener_generacion
         self.iniciar_generacion = iniciar_generacion
         self.music_state_provider = music_state_provider
@@ -135,9 +209,13 @@ class ChatUI:
         self._music_activity_messages: list[str] = []
         self._mensajes: list[dict[str, str]] = []
         self._mensajes_visuales: list[tuple[str, tk.Label]] = []
+        self._conversation_id: str | None = None
+        self._conversation_ids: list[str] = []
+        self._conversation_titles: list[str] = []
         self._texto_respuesta = ""
         self._etiqueta_respuesta: tk.Label | None = None
         self._rueda_pendiente = 0
+        self._desplazamiento_pendiente: str | None = None
         self._rueda_ajustes_pendiente = 0
         self._placeholder_activo = True
         self._generacion_cancelada = False
@@ -205,6 +283,7 @@ class ChatUI:
 
         self._crear_distribucion()
         self._crear_barra_lateral()
+        self._refrescar_lista_conversaciones()
         self._crear_encabezado()
         self._crear_area_conversacion()
         self._crear_compositor()
@@ -269,32 +348,82 @@ class ChatUI:
             padx=14,
             pady=11,
         )
-        self.boton_nuevo.pack(fill=tk.X, padx=14, pady=(0, 24))
+        self.boton_nuevo.pack(fill=tk.X, padx=14, pady=(0, 16))
         if self.nueva_conversacion is None:
             self.boton_nuevo.configure(state=tk.DISABLED)
 
         tk.Label(
             self.lateral,
-            text="HOY",
+            text="CONVERSACIONES",
             bg=_COLORES["sidebar"],
             fg=_COLORES["muted"],
             font=(_FUENTE, 8, "bold"),
             anchor="w",
         ).pack(fill=tk.X, padx=19, pady=(0, 7))
 
-        self.chat_actual = self._crear_boton(
+        contenedor_chats = tk.Frame(
             self.lateral,
-            "●   Nueva conversación",
-            lambda: None,
-            bg=_COLORES["selected"],
+            bg=_COLORES["sidebar"],
+        )
+        contenedor_chats.pack(
+            fill=tk.BOTH,
+            expand=True,
+            padx=10,
+        )
+        self.lista_chats = tk.Listbox(
+            contenedor_chats,
+            height=8,
+            activestyle="none",
+            exportselection=False,
+            relief=tk.FLAT,
+            borderwidth=0,
+            highlightbackground=_COLORES["border"],
+            highlightthickness=1,
+            selectborderwidth=0,
+            bg=_COLORES["surface"],
+            fg=_COLORES["text"],
+            selectbackground=_COLORES["primary"],
+            selectforeground=_COLORES["on_primary"],
+            font=(_FUENTE, 10),
+        )
+        barra_chats = tk.Scrollbar(
+            contenedor_chats,
+            orient=tk.VERTICAL,
+            command=self.lista_chats.yview,
+            width=10,
+            relief=tk.FLAT,
+            borderwidth=0,
+            highlightthickness=0,
+            bg=_COLORES["scrollbar"],
+            troughcolor=_COLORES["sidebar"],
+            activebackground=_COLORES["primary"],
+        )
+        self.lista_chats.configure(yscrollcommand=barra_chats.set)
+        self.lista_chats.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        barra_chats.pack(side=tk.RIGHT, fill=tk.Y)
+        self.lista_chats.bind(
+            "<Double-Button-1>",
+            self._abrir_conversacion_seleccionada,
+        )
+        self.lista_chats.bind(
+            "<Return>",
+            self._abrir_conversacion_seleccionada,
+        )
+        self.boton_eliminar_chat = self._crear_boton(
+            self.lateral,
+            "Eliminar chat seleccionado",
+            self.eliminar_conversacion,
+            bg=_COLORES["sidebar"],
             fg=_COLORES["muted"],
-            active_bg=_COLORES["selected"],
-            font=(_FUENTE, 9),
+            active_bg=_COLORES["surface_alt"],
+            font=(_FUENTE, 8),
             anchor="w",
             padx=10,
-            pady=9,
+            pady=7,
         )
-        self.chat_actual.pack(fill=tk.X, padx=10)
+        self.boton_eliminar_chat.pack(fill=tk.X, padx=10, pady=(2, 8))
+        if self.borrar_conversacion is None:
+            self.boton_eliminar_chat.configure(state=tk.DISABLED)
 
         self.boton_modelos = self._crear_boton(
             self.lateral,
@@ -627,6 +756,12 @@ class ChatUI:
         roles_color = {
             color.casefold(): role for role, color in DEFAULT_COLORS.items()
         }
+        roles_color.update(
+            {
+                color.casefold(): role
+                for role, color in self.tema.colors.items()
+            }
+        )
         pendientes = [raiz]
         while pendientes:
             widget = pendientes.pop()
@@ -905,6 +1040,14 @@ class ChatUI:
         """Encola la apertura de la cola para ejecutarla en el hilo de Tk."""
         self.cola.put(("open_music_queue", None))
 
+    def solicitar_mostrar_reproductor_musica(self) -> None:
+        """Encola la apertura del reproductor para ejecutarla en el hilo de Tk."""
+        self.cola.put(("open_music_player", None))
+
+    def solicitar_ocultar_reproductor_musica(self) -> None:
+        """Encola el ocultamiento del reproductor en el hilo de Tk."""
+        self.cola.put(("hide_music_player", None))
+
     def _cerrar_ajustes_musica(self) -> None:
         self._dialogo_ajustes_musica = None
 
@@ -931,10 +1074,13 @@ class ChatUI:
             return None
 
     def _enviar_comando_musica(self, command: str) -> None:
-        """Envía un control del reproductor por el enrutador habitual del chat."""
+        """Envía un control musical sin registrarlo como mensaje del chat."""
         def ejecutar() -> None:
             try:
-                self.al_enviar(command, self.mostrar_notificacion)
+                sender = getattr(self, "enviar_comando_musica", None)
+                if sender is None:
+                    sender = self.al_enviar
+                sender(command, self.mostrar_notificacion)
             except (RuntimeError, TypeError, ValueError) as error:
                 self.mostrar_notificacion(
                     f"No pude controlar la música: {error}"
@@ -1015,16 +1161,31 @@ class ChatUI:
 
     def _manejar_comando_reproductor(self, texto: str) -> bool:
         """Ejecuta comandos locales de visibilidad del reproductor."""
-        if texto.casefold().split() != ["/player", "hide"]:
-            return False
-        if self._dialogo_musica is None:
-            self.mostrar_notificacion("El reproductor de música no está abierto.")
-        else:
-            self._dialogo_musica.hide()
-            self.mostrar_notificacion(
-                "Reproductor oculto. Usa Ajustes de música para mostrarlo."
-            )
-        return True
+        comando = " ".join(texto.casefold().split())
+        accion = _accion_visibilidad_reproductor(texto)
+        if comando == "/player hide" or accion == "hide":
+            dialog = self._dialogo_musica
+            if dialog is None or not dialog.window.winfo_exists():
+                self.mostrar_notificacion(
+                    "El reproductor de música no está abierto."
+                )
+            else:
+                dialog.hide()
+                self.mostrar_notificacion(
+                    "Reproductor oculto. Usa Ajustes de música para mostrarlo."
+                )
+            return True
+
+        if comando == "/player show" or accion == "show":
+            dialog = self._dialogo_musica
+            if dialog is not None and dialog.window.winfo_exists():
+                dialog.show()
+                dialog.window.lift()
+            else:
+                self.mostrar_reproductor_musica()
+            return True
+
+        return False
 
     def _ajustar_volumen_musica(self, level: int) -> None:
         if self.music_volume_setter is None:
@@ -1391,133 +1552,6 @@ class ChatUI:
             fg=_COLORES["numbers"],
             font=(_FUENTE, 10, "bold"),
         ).pack(side=tk.RIGHT)
-
-        bloque_musica = tk.Frame(
-            panel_izquierdo,
-            bg=_COLORES["surface"],
-            highlightbackground=_COLORES["border"],
-            highlightthickness=1,
-        )
-        bloque_musica.pack(fill=tk.X, pady=(0, 12))
-        tk.Label(
-            bloque_musica,
-            text="Música",
-            bg=_COLORES["surface"],
-            fg=_COLORES["text"],
-            font=(_FUENTE, 10, "bold"),
-            anchor="w",
-        ).pack(fill=tk.X, padx=12, pady=(8, 2))
-        tk.Label(
-            bloque_musica,
-            text="Reproduce y controla música directamente desde el chat.",
-            bg=_COLORES["surface"],
-            fg=_COLORES["muted"],
-            font=(_FUENTE, 8),
-            anchor="w",
-            wraplength=360,
-            justify=tk.LEFT,
-        ).pack(fill=tk.X, padx=12, pady=(0, 8))
-        self._crear_boton(
-            bloque_musica,
-            "Abrir configuración de música",
-            self.mostrar_ajustes_musica,
-            bg=_COLORES["primary"],
-            fg=_COLORES["on_primary"],
-            active_bg=_COLORES["primary_dark"],
-            font=(_FUENTE, 9, "bold"),
-            padx=10,
-            pady=7,
-        ).pack(fill=tk.X, padx=12, pady=(0, 9))
-        acciones_musica = tk.Frame(bloque_musica, bg=_COLORES["surface"])
-        acciones_musica.pack(fill=tk.X, padx=12, pady=(0, 9))
-        for label, command in (
-            ("Pausar", "/pause"),
-            ("Seguir", "/resume"),
-            ("Siguiente", "/skip"),
-            ("Detener", "/stop"),
-        ):
-            self._crear_boton(
-                acciones_musica,
-                label,
-                lambda value=command: self._enviar_comando_musica(value),
-                bg=_COLORES["surface_alt"],
-                fg=_COLORES["text"],
-                active_bg=_COLORES["selected"],
-                font=(_FUENTE, 8),
-                padx=6,
-                pady=6,
-            ).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
-        tk.Label(
-            bloque_musica,
-            text=(
-                "Usa /play canción o /queue canción para añadir temas; "
-                "/player hide lo oculta."
-            ),
-            bg=_COLORES["surface"],
-            fg=_COLORES["muted"],
-            font=(_FUENTE, 8),
-            anchor="w",
-            wraplength=360,
-            justify=tk.LEFT,
-        ).pack(fill=tk.X, padx=12, pady=(0, 9))
-        fila_radio_musica = tk.Frame(
-            bloque_musica,
-            bg=_COLORES["surface"],
-        )
-        fila_radio_musica.pack(fill=tk.X, padx=12, pady=(0, 8))
-        tk.Label(
-            fila_radio_musica,
-            text="Esquinas del reproductor",
-            bg=_COLORES["surface"],
-            fg=_COLORES["text"],
-            font=(_FUENTE, 9),
-        ).pack(side=tk.LEFT)
-        self._texto_radio_musica = tk.Label(
-            fila_radio_musica,
-            text=_ETIQUETAS_ESCALA_ESQUINAS[
-                self.preferencias["music_player_corner_scale"]
-            ],
-            bg=_COLORES["surface"],
-            fg=_COLORES["secondary"],
-            font=(_FUENTE, 9, "bold"),
-        )
-        self._texto_radio_musica.pack(side=tk.RIGHT, padx=(8, 0))
-        self._escala_radio_musica = tk.Scale(
-            fila_radio_musica,
-            from_=0,
-            to=2,
-            resolution=1,
-            orient=tk.HORIZONTAL,
-            showvalue=False,
-            length=150,
-            command=self._cambiar_radio_reproductor_musica,
-            bg=_COLORES["surface"],
-            fg=_COLORES["text"],
-            troughcolor=_COLORES["surface_alt"],
-            activebackground=_COLORES["primary"],
-            highlightthickness=0,
-            relief=tk.FLAT,
-        )
-        self._escala_radio_musica.set(
-            self.preferencias["music_player_corner_scale"]
-        )
-        self._escala_radio_musica.pack(side=tk.RIGHT)
-        self._variable_reproductor_siempre_encima = tk.BooleanVar(
-            value=self.preferencias["music_player_always_on_top"]
-        )
-        tk.Checkbutton(
-            bloque_musica,
-            text="Mantener el reproductor sobre otras ventanas",
-            variable=self._variable_reproductor_siempre_encima,
-            command=self._cambiar_reproductor_siempre_encima,
-            bg=_COLORES["surface"],
-            fg=_COLORES["text"],
-            activebackground=_COLORES["surface"],
-            activeforeground=_COLORES["text"],
-            selectcolor=_COLORES["surface_alt"],
-            font=(_FUENTE, 9),
-            anchor="w",
-        ).pack(fill=tk.X, padx=12, pady=(0, 8))
 
         tk.Label(
             panel_derecho,
@@ -2276,9 +2310,18 @@ class ChatUI:
 
     def _desplazar_al_final(self) -> None:
         """Desplaza el historial para mostrar el mensaje más reciente."""
-        self.root.after_idle(
-            lambda: self.canvas.yview_moveto(1.0)
+        if getattr(self, "_desplazamiento_pendiente", None) is not None:
+            return
+        self._desplazamiento_pendiente = self.root.after(
+            10,
+            self._completar_desplazamiento,
         )
+
+    def _completar_desplazamiento(self) -> None:
+        """Ajusta el scroll cuando Tk ya procesó los cambios de geometría."""
+        self._desplazamiento_pendiente = None
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        self.canvas.yview_moveto(1.0)
 
     def _actualizar_region_desplazamiento(self, event: tk.Event) -> None:
         """Actualiza el área desplazable cuando cambian los mensajes."""
@@ -2429,7 +2472,6 @@ class ChatUI:
             "",
             auto_scroll=False,
         )
-        self._actualizar_titulo_chat(texto)
 
         log_process("interface.chat_ui", f"Mensaje recibido; caracteres={len(texto)}", status="RUN")
         self._worker = threading.Thread(
@@ -2485,24 +2527,16 @@ class ChatUI:
         if settings_dialog is not None:
             settings_dialog.close()
 
-    def _actualizar_titulo_chat(self, texto: str) -> None:
-        """Resume el primer mensaje en el título del chat de la barra lateral."""
-        if len(self._mensajes) == 2:
-            resumen = " ".join(texto.split())
-            if len(resumen) > 25:
-                resumen = resumen[:22].rstrip() + "…"
-            self.chat_actual.configure(text=f"●   {resumen}")
-
     def mostrar(self, fragmento: str) -> None:
         """Encola un fragmento de respuesta para actualizar la ventana."""
         if self._generacion_cancelada:
             return
         self.cola.put(("fragmento", fragmento))
 
-    def completar_inicio(self, bienvenida: str) -> None:
-        """Publica la bienvenida cuando los servicios terminan de iniciar."""
+    def completar_inicio(self, state: Mapping[str, object] | str) -> None:
+        """Publica el chat restaurado cuando los servicios terminan de iniciar."""
         if not self._cerrando:
-            self.cola.put(("inicio_completado", bienvenida))
+            self.cola.put(("inicio_completado", state))
 
     def reportar_error_inicio(self, error: str) -> None:
         """Muestra un fallo de inicialización sin habilitar el chat."""
@@ -2554,6 +2588,185 @@ class ChatUI:
             log_process("interface.chat_ui", "Hilo de respuesta finalizado", status="OK")
         self.cola.put(("fin", None))
 
+    def _refrescar_lista_conversaciones(
+        self,
+        seleccionar_id: str | None = None,
+    ) -> None:
+        provider = getattr(self, "lista_conversaciones", None)
+        if provider is None:
+            return
+        conversaciones = provider()
+        if not isinstance(conversaciones, list):
+            raise TypeError("El historial debe devolver una lista de conversaciones")
+        conversacion_activa = (
+            seleccionar_id
+            if seleccionar_id is not None
+            else getattr(self, "_conversation_id", None)
+        )
+        self.lista_chats.delete(0, tk.END)
+        self._conversation_ids.clear()
+        self._conversation_titles.clear()
+        for conversacion in conversaciones:
+            if (
+                not isinstance(conversacion, dict)
+                or not isinstance(conversacion.get("id"), str)
+                or not isinstance(conversacion.get("title"), str)
+            ):
+                raise TypeError("El historial devolvió una conversación inválida")
+            conversation_id = conversacion["id"]
+            title = " ".join(conversacion["title"].split())
+            if len(title) > 28:
+                title = title[:27].rstrip() + "…"
+            self._conversation_ids.append(conversation_id)
+            display_title = title or "Nueva conversación"
+            self._conversation_titles.append(display_title)
+            self.lista_chats.insert(tk.END, f"  {display_title}")
+            if conversation_id == conversacion_activa:
+                index = len(self._conversation_ids) - 1
+                self.lista_chats.selection_set(index)
+                self.lista_chats.see(index)
+
+    def _abrir_conversacion_seleccionada(
+        self,
+        _event: tk.Event | None = None,
+    ) -> str | None:
+        if (
+            self.ocupado
+            or self._iniciando
+            or self.abrir_conversacion is None
+        ):
+            return "break" if _event is not None else None
+        seleccion = self.lista_chats.curselection()
+        if not seleccion:
+            return "break" if _event is not None else None
+        index = seleccion[0]
+        if not 0 <= index < len(self._conversation_ids):
+            return "break" if _event is not None else None
+        conversation_id = self._conversation_ids[index]
+        if conversation_id == self._conversation_id:
+            return "break" if _event is not None else None
+        self.ocupado = True
+        self._actualizar_estado_botones()
+        self._worker = threading.Thread(
+            target=self._abrir_conversacion_guardada,
+            args=(conversation_id,),
+            daemon=True,
+        )
+        self._worker.start()
+        return "break" if _event is not None else None
+
+    def _abrir_conversacion_guardada(self, conversation_id: str) -> None:
+        try:
+            if self.abrir_conversacion is None:
+                raise RuntimeError("No está conectado el historial de conversaciones")
+            state = self.abrir_conversacion(conversation_id)
+        except Exception as error:
+            self.cola.put(("error_conversacion", str(error)))
+        else:
+            self.cola.put(("conversacion_abierta", state))
+
+    def eliminar_conversacion(self) -> None:
+        if (
+            self._cerrando
+            or self._iniciando
+            or self.ocupado
+            or self.borrar_conversacion is None
+        ):
+            return
+        seleccion = self.lista_chats.curselection()
+        if seleccion:
+            index = seleccion[0]
+            if not 0 <= index < len(self._conversation_ids):
+                return
+            conversation_id = self._conversation_ids[index]
+            title = self._conversation_titles[index]
+        else:
+            conversation_id = getattr(self, "_conversation_id", None)
+            if not isinstance(conversation_id, str):
+                return
+            active_index = (
+                self._conversation_ids.index(conversation_id)
+                if conversation_id in self._conversation_ids
+                else None
+            )
+            title = (
+                self._conversation_titles[active_index]
+                if active_index is not None
+                else "conversación activa"
+            )
+        if not messagebox.askyesno(
+            "Eliminar conversación",
+            f"Se borrará «{title}» de este dispositivo. "
+            "Esta acción no se puede deshacer.",
+            parent=self.root,
+        ):
+            return
+        self.ocupado = True
+        self._actualizar_estado_botones()
+        self._worker = threading.Thread(
+            target=self._borrar_conversacion_guardada,
+            args=(conversation_id,),
+            daemon=True,
+        )
+        self._worker.start()
+
+    def _borrar_conversacion_guardada(self, conversation_id: str) -> None:
+        try:
+            if self.borrar_conversacion is None:
+                raise RuntimeError("No está conectado el historial de conversaciones")
+            state = self.borrar_conversacion(conversation_id)
+        except Exception as error:
+            self.cola.put(("error_conversacion", str(error)))
+        else:
+            self.cola.put(("conversacion_borrada", state))
+
+    def _mostrar_conversacion(self, state: Mapping[str, object]) -> None:
+        conversation_id = state.get("id")
+        title = state.get("title")
+        messages = state.get("messages")
+        if conversation_id is not None and not isinstance(conversation_id, str):
+            raise TypeError("La conversación debe incluir un ID válido")
+        if not isinstance(title, str):
+            raise TypeError("La conversación debe incluir un título")
+        if not isinstance(messages, list):
+            raise TypeError("La conversación debe incluir una lista de mensajes")
+        for message in messages:
+            if (
+                not isinstance(message, dict)
+                or not isinstance(message.get("role"), str)
+                or message.get("role") not in {"user", "assistant"}
+                or not isinstance(message.get("content"), str)
+            ):
+                raise TypeError("La conversación contiene un mensaje inválido")
+
+        for widget in self.contenedor_mensajes.winfo_children():
+            widget.destroy()
+        self._mensajes.clear()
+        self._mensajes_visuales.clear()
+        self._notificaciones_pendientes.clear()
+        self._etiqueta_respuesta = None
+        self._texto_respuesta = ""
+        self._conversation_id = conversation_id
+        if messages:
+            for message in messages:
+                self._agregar_mensaje(
+                    message["role"],
+                    message["content"],
+                    auto_scroll=False,
+                )
+        else:
+            welcome = state.get("welcome", state.get("text"))
+            if not isinstance(welcome, str) or not welcome:
+                welcome = (
+                    "Hola, soy THANIA, tu asistente personal local. "
+                    "¿Qué te gustaría hacer?"
+                )
+            self._agregar_mensaje("assistant", welcome, auto_scroll=False)
+        self._refrescar_lista_conversaciones(seleccionar_id=conversation_id)
+        self.ocupado = False
+        self._actualizar_estado_botones()
+        self._desplazar_al_final()
+
     def iniciar_nueva_conversacion(self) -> None:
         """Solicita un contexto nuevo sin bloquear la ventana."""
         if (
@@ -2579,9 +2792,11 @@ class ChatUI:
     def _crear_nueva_conversacion(self) -> None:
         """Obtiene el saludo inicial de la nueva conversación."""
         try:
-            bienvenida = self.nueva_conversacion()
-            if not isinstance(bienvenida, str):
-                raise TypeError("La nueva conversación debe devolver texto")
+            state = self.nueva_conversacion()
+            if not isinstance(state, Mapping):
+                raise TypeError("La nueva conversación debe devolver su contexto")
+            if not isinstance(state.get("text"), str):
+                raise TypeError("La nueva conversación debe devolver una bienvenida")
         except Exception as error:
             if self._generacion_cancelada:
                 log_process(
@@ -2601,7 +2816,7 @@ class ChatUI:
             if self._generacion_cancelada:
                 self.cola.put(("fin", None))
             else:
-                self.cola.put(("nuevo_chat", bienvenida))
+                self.cola.put(("nuevo_chat", state))
 
     def _actualizar_estado_botones(self) -> None:
         """Refleja en los controles si hay una operación activa."""
@@ -2665,6 +2880,20 @@ class ChatUI:
             if self.ocupado or self._iniciando
             else tk.NORMAL
         )
+        if hasattr(self, "lista_chats"):
+            self.lista_chats.configure(
+                state=tk.DISABLED if estado == tk.DISABLED else tk.NORMAL
+            )
+        if hasattr(self, "boton_eliminar_chat"):
+            puede_borrar = getattr(self, "borrar_conversacion", None) is not None
+            self.boton_eliminar_chat.configure(
+                state=(
+                    tk.NORMAL
+                    if estado == tk.NORMAL
+                    and puede_borrar
+                    else tk.DISABLED
+                )
+            )
         if self.nueva_conversacion is not None:
             self.boton_nuevo.configure(state=estado)
 
@@ -2719,6 +2948,13 @@ class ChatUI:
                     self._actualizar_estado_botones()
                     self.entrada.focus_set()
                     self._mostrar_notificaciones_pendientes()
+                    self._refrescar_lista_conversaciones(
+                        seleccionar_id=getattr(
+                            self,
+                            "_conversation_id",
+                            None,
+                        )
+                    )
                     self._desplazar_al_final()
                 elif tipo == "notificacion":
                     if self.ocupado:
@@ -2738,12 +2974,24 @@ class ChatUI:
                     ):
                         dialog.add_activity(message)
                         dialog.refresh_state()
+                    if message.startswith(("No pude ", "No se pudo ")):
+                        if self.ocupado:
+                            self._notificaciones_pendientes.append(message)
+                        else:
+                            self._agregar_mensaje("assistant", message)
                 elif tipo == "open_music_queue":
                     self.mostrar_cola_musica()
+                elif tipo == "open_music_player":
+                    self._manejar_comando_reproductor("/player show")
+                elif tipo == "hide_music_player":
+                    self._manejar_comando_reproductor("/player hide")
                 elif tipo == "inicio_completado":
                     self._iniciando = False
                     self.entrada.configure(state=tk.NORMAL)
-                    self._reiniciar_vista(str(dato))
+                    if isinstance(dato, Mapping):
+                        self._mostrar_conversacion(dato)
+                    else:
+                        self._reiniciar_vista(str(dato))
                 elif tipo == "error_inicio":
                     self._reiniciar_vista(
                         f"No se pudo iniciar THANIA:\n{dato}"
@@ -2763,8 +3011,19 @@ class ChatUI:
                 elif tipo == "cancel_error":
                     self._agregar_mensaje("error", str(dato))
                 elif tipo == "nuevo_chat":
-                    self._reiniciar_vista(str(dato))
+                    if isinstance(dato, Mapping):
+                        self._mostrar_conversacion(dato)
+                    else:
+                        self._reiniciar_vista(str(dato))
                 elif tipo == "error_nuevo_chat":
+                    self._agregar_mensaje("error", str(dato))
+                    self.ocupado = False
+                    self._actualizar_estado_botones()
+                elif tipo in {"conversacion_abierta", "conversacion_borrada"}:
+                    if not isinstance(dato, Mapping):
+                        raise TypeError("El módulo de IA devolvió un chat inválido")
+                    self._mostrar_conversacion(dato)
+                elif tipo == "error_conversacion":
                     self._agregar_mensaje("error", str(dato))
                     self.ocupado = False
                     self._actualizar_estado_botones()
@@ -2788,7 +3047,6 @@ class ChatUI:
         self._notificaciones_pendientes.clear()
         self._etiqueta_respuesta = None
         self._texto_respuesta = ""
-        self.chat_actual.configure(text="●   Nueva conversación")
         self._agregar_mensaje("assistant", bienvenida)
         self.ocupado = False
         self._actualizar_estado_botones()

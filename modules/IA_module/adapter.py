@@ -12,15 +12,28 @@ from modules.model_settings import (
     models_for_role,
     resolve_installed_model_name,
 )
+from .conversation_store import ConversationStore
 
 if __package__:
     from .chat_context import ContextoChat
-    from .intent_classifier import detectar_intenciones_media
+    from .intent_classifier import (
+        MediaIntent,
+        clasificar_solicitudes_compuestas,
+        detectar_intenciones_media,
+        es_inicio_orden_musical,
+        separar_solicitudes_compuestas,
+    )
     from .ollama_server import detener_ollama, iniciar_ollama
     from .stop_control import ControlGeneracion, es_comando_silencio
 else:
     from modules.IA_module.chat_context import ContextoChat
-    from modules.IA_module.intent_classifier import detectar_intenciones_media
+    from modules.IA_module.intent_classifier import (
+        MediaIntent,
+        clasificar_solicitudes_compuestas,
+        detectar_intenciones_media,
+        es_inicio_orden_musical,
+        separar_solicitudes_compuestas,
+    )
     from modules.IA_module.ollama_server import detener_ollama, iniciar_ollama
     from modules.IA_module.stop_control import ControlGeneracion, es_comando_silencio
 
@@ -35,6 +48,7 @@ class IAModule:
         memoria: MemoryModule | None = None,
         model_preferences: ModelPreferences | None = None,
         memory_dispatcher: Callable[[ModuleRequest], ModuleResponse] | None = None,
+        conversation_store: ConversationStore | None = None,
     ) -> None:
         """Prepara el adaptador sin iniciar todavía recursos externos.
 
@@ -47,6 +61,7 @@ class IAModule:
         self._memoria = memoria
         self._model_preferences = model_preferences or load_model_preferences()
         self._memory_dispatcher = memory_dispatcher
+        self._conversation_store = conversation_store
 
     def start(self) -> None:
         """Inicia Ollama y prepara el contexto conversacional.
@@ -64,7 +79,11 @@ class IAModule:
                     self._memoria,
                     self._model_preferences,
                     memory_dispatcher=self._memory_dispatcher,
+                    conversation_store=self._conversation_store,
+                    restore_latest=True,
                 )
+            else:
+                self._contexto.recargar_historial()
             self._control_generacion.reiniciar()
             log_process("ia.adapter", "Contexto de conversación preparado", status="OK")
         except Exception as start_error:
@@ -182,11 +201,72 @@ class IAModule:
                 self._memoria,
                 self._model_preferences,
                 memory_dispatcher=self._memory_dispatcher,
+                conversation_store=self._conversation_store,
             )
             texto = contexto_nuevo.mensaje_inicial()
             self._contexto = contexto_nuevo
             log_process("ia.adapter", "Nueva conversación preparada", status="OK")
-            return ModuleResponse({"text": texto})
+            return ModuleResponse(
+                {
+                    "text": texto,
+                    **self._conversation_state(contexto_nuevo),
+                }
+            )
+
+        if request.action == "current_chat":
+            return ModuleResponse(self._conversation_state(self._contexto))
+
+        if request.action == "open_chat":
+            conversation_id = request.payload.get("id")
+            if not isinstance(conversation_id, str):
+                raise ValueError("La solicitud requiere el ID de una conversación")
+            contexto = ContextoChat(
+                self._control_generacion,
+                self._memoria,
+                self._model_preferences,
+                memory_dispatcher=self._memory_dispatcher,
+                conversation_store=self._conversation_store,
+                conversation_id=conversation_id,
+            )
+            self._contexto = contexto
+            return ModuleResponse(self._conversation_state(contexto))
+
+        if request.action == "delete_chat":
+            conversation_id = request.payload.get("id")
+            if not isinstance(conversation_id, str):
+                raise ValueError("La solicitud requiere el ID de una conversación")
+            if self._conversation_store is None:
+                raise RuntimeError("El almacenamiento de conversaciones no está configurado")
+            if not self._conversation_store.delete(conversation_id):
+                raise ValueError("La conversación que intentas borrar ya no existe")
+            if self._contexto.conversation_id == conversation_id:
+                latest = self._conversation_store.latest()
+                if latest is not None:
+                    self._contexto = ContextoChat(
+                        self._control_generacion,
+                        self._memoria,
+                        self._model_preferences,
+                        memory_dispatcher=self._memory_dispatcher,
+                        conversation_store=self._conversation_store,
+                        conversation_id=latest.id,
+                    )
+                else:
+                    self._contexto = ContextoChat(
+                        self._control_generacion,
+                        self._memoria,
+                        self._model_preferences,
+                        memory_dispatcher=self._memory_dispatcher,
+                        conversation_store=self._conversation_store,
+                    )
+            return ModuleResponse(self._conversation_state(self._contexto))
+
+        if request.action == "record_turn":
+            user_text = request.payload.get("user_text")
+            assistant_text = request.payload.get("assistant_text")
+            if not isinstance(user_text, str) or not isinstance(assistant_text, str):
+                raise ValueError("El turno requiere texto de usuario y de THANIA")
+            self._contexto.registrar_turno(user_text, assistant_text)
+            return ModuleResponse({"saved": True})
 
         if request.action == "stop":
             self._control_generacion.solicitar_detencion()
@@ -220,6 +300,7 @@ class IAModule:
                 respuesta_texto = respuesta_memoria.payload.get("text")
                 if not isinstance(respuesta_texto, str):
                     raise TypeError("El módulo de memoria debe devolver texto")
+                self._contexto.registrar_turno(texto, respuesta_texto)
                 if emit is not None:
                     emit(
                         ModuleEvent(
@@ -233,6 +314,18 @@ class IAModule:
             self._control_generacion.reiniciar()
 
             partes = []
+
+            def emitir_fragmento(fragmento: str) -> None:
+                partes.append(fragmento)
+                if emit is not None:
+                    emit(
+                        ModuleEvent(
+                            source=self.module_id,
+                            name="chat.chunk",
+                            payload={"text": fragmento},
+                        )
+                    )
+
             print_stage(1, 3, "Analizando la solicitud")
             log_process(
                 "ia.adapter",
@@ -240,10 +333,27 @@ class IAModule:
                 status="RUN",
             )
 
-            intenciones_media = detectar_intenciones_media(
-                texto,
-                model=self._model_preferences.classification_model,
+            solicitudes = separar_solicitudes_compuestas(texto)
+            es_mixto = len(solicitudes) > 1 and any(
+                not es_inicio_orden_musical(solicitud)
+                for solicitud in solicitudes
             )
+            if es_mixto:
+                tareas_compuestas = clasificar_solicitudes_compuestas(
+                    texto,
+                    model=self._model_preferences.classification_model,
+                )
+                intenciones_media = tuple(
+                    intencion
+                    for _solicitud, intencion in tareas_compuestas
+                    if intencion is not None
+                )
+            else:
+                tareas_compuestas = ()
+                intenciones_media = detectar_intenciones_media(
+                    texto,
+                    model=self._model_preferences.classification_model,
+                )
             if self._control_generacion.esta_detenida():
                 return ModuleResponse({"text": "Operación detenida."})
             if intenciones_media:
@@ -257,11 +367,19 @@ class IAModule:
                 consulta_media = " y ".join(
                     intencion.query for intencion in intenciones_media
                 )
-                self._contexto.registrar_accion_externa(
-                    texto,
-                    intenciones_media[0].action,
-                    consulta_media,
+                es_mensaje_compuesto = (
+                    len(tareas_compuestas) > 1
+                    and any(
+                        intencion is None
+                        for _solicitud, intencion in tareas_compuestas
+                    )
                 )
+                if not es_mensaje_compuesto:
+                    self._contexto.registrar_accion_externa(
+                        texto,
+                        intenciones_media[0].action,
+                        consulta_media,
+                    )
                 print_stage(2, 3, "Ejecutando la acción solicitada")
                 log_process(
                     "ia.adapter",
@@ -269,22 +387,45 @@ class IAModule:
                     f"{', '.join(i.action for i in intenciones_media)}",
                     status="OK",
                 )
+                if es_mensaje_compuesto:
+                    for solicitud, intencion_media in tareas_compuestas:
+                        if intencion_media is None:
+                            self._contexto.responder(
+                                solicitud,
+                                emitir_fragmento,
+                            )
+                            continue
+                        if emit is not None:
+                            emit(
+                                ModuleEvent(
+                                    source=self.module_id,
+                                    name=eventos_media[intencion_media.action],
+                                    payload=self._payload_intencion_media(
+                                        intencion_media
+                                    ),
+                                )
+                            )
+                    print_stage(
+                        3,
+                        3,
+                        "Tareas completadas en el orden solicitado",
+                    )
+                    return ModuleResponse(
+                        {
+                            "intent": "compound",
+                            "query": consulta_media,
+                            "text": "".join(partes),
+                        }
+                    )
                 if emit is not None:
                     for intencion_media in intenciones_media:
-                        payload = {}
-                        if intencion_media.action == "set_volume":
-                            payload = {"level": intencion_media.level}
-                        elif intencion_media.action == "play_music":
-                            payload = {
-                                "query": intencion_media.query,
-                                "track": intencion_media.track,
-                                "artist": intencion_media.artist,
-                            }
                         emit(
                             ModuleEvent(
                                 source=self.module_id,
                                 name=eventos_media[intencion_media.action],
-                                payload=payload,
+                                payload=self._payload_intencion_media(
+                                    intencion_media
+                                ),
                             )
                         )
                 print_stage(3, 3, "Acción enviada al módulo correspondiente")
@@ -296,26 +437,6 @@ class IAModule:
                 )
 
             print_stage(2, 3, "Generando respuesta con Ollama")
-
-            def emitir_fragmento(fragmento: str) -> None:
-                """Acumula el texto final y publica su fragmento al Core.
-
-                Args:
-                    fragmento: Parte de la respuesta generada por el modelo.
-
-                Returns:
-                    None.
-                """
-                partes.append(fragmento)
-                if emit is not None:
-                    emit(
-                        ModuleEvent(
-                            source=self.module_id,
-                            name="chat.chunk",
-                            payload={"text": fragmento},
-                        )
-                    )
-
             self._contexto.responder(texto, emitir_fragmento)
             respuesta = "".join(partes)
             print_stage(3, 3, "Respuesta de THANIA completada")
@@ -329,12 +450,37 @@ class IAModule:
 
         raise ValueError(f"Acción de IA no soportada: {request.action}")
 
+    @staticmethod
+    def _payload_intencion_media(
+        intencion: MediaIntent,
+    ) -> dict[str, object]:
+        if intencion.action == "set_volume":
+            return {"level": intencion.level}
+        if intencion.action == "play_music":
+            payload: dict[str, object] = {
+                "query": intencion.query,
+                "track": intencion.track,
+                "artist": intencion.artist,
+            }
+            if intencion.single_track:
+                payload["single_track"] = True
+            return payload
+        return {}
+
     def _dispatch_memory(self, request: ModuleRequest) -> ModuleResponse:
         if self._memory_dispatcher is not None:
             return self._memory_dispatcher(request)
         if self._memoria is None:
             raise RuntimeError("El módulo de memoria no está configurado")
         return self._memoria.handle(request, emit=None)
+
+    @staticmethod
+    def _conversation_state(contexto: ContextoChat) -> dict[str, object]:
+        return {
+            "id": contexto.conversation_id,
+            "title": contexto.conversation_title,
+            "messages": list(contexto.conversation_messages),
+        }
 
     def stop(self) -> None:
         """Descarga el adaptador sin cerrar Ollama durante la sesión.

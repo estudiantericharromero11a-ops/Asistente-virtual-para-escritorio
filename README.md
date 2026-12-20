@@ -38,9 +38,6 @@ Actualmente disponible:
 - Arquitectura modular coordinada por un Core central.
 - Registro de actividad y etapas del proceso en consola.
 
-El módulo de empleo está temporalmente desactivado; las peticiones laborales
-se envían al chat normal y no inician búsquedas.
-
 Capacidades mostradas en la interfaz pero todavía no implementadas:
 
 - Biblioteca general de conversaciones.
@@ -75,15 +72,6 @@ por el contenido. Las pestañas de Ajustes de música también tienen
 desplazamiento y la ventana mantiene un tamaño mínimo de 720 × 600 para que sus
 controles sigan accesibles.
 
-### Empleo
-
-La integración de búsqueda de empleo está temporalmente desactivada. El código
-y la documentación del módulo se conservan para una posible reactivación, pero
-los mensajes sobre vacantes se tratan como conversación normal: no se ejecutan
-búsquedas, scrapers ni operaciones sobre el perfil laboral. Consulta
-[la documentación del módulo](docs/modules/job_module/README.md) para conocer
-su estado y capacidades previstas.
-
 ### Memoria personal
 
 THANIA puede guardar recuerdos que indiques explícitamente, buscarlos por
@@ -112,8 +100,13 @@ o VRAM.
 
 THANIA integra la reproducción en la aplicación de escritorio: yt-dlp busca o
 resuelve canciones y VLC reproduce sus streams sin descargar el audio a disco.
-Se necesita conexión a Internet, `yt-dlp`, `python-vlc` y VLC Media Player
-instalado en el equipo; no se necesita una clave de API ni Google Chrome.
+Se necesita conexión a Internet, `yt-dlp`, `python-vlc` y VLC Media Player de
+escritorio instalado en el equipo; `python-vlc` por sí solo no incluye
+`libvlc.dll`. En Windows, instala VLC con la misma arquitectura que Python
+(normalmente 64 bits). No se necesita una clave de API ni Google Chrome.
+Las funciones musicales aceptan instrucciones en lenguaje natural; para
+paráfrasis y errores de escritura, el modelo local las traduce a comandos
+musicales admitidos.
 
 Las órdenes reconocidas, como «pon música», «pon salsa» o «reproduce [título]»,
 se procesan en el módulo musical en vez de enviarse al chat general. La mezcla
@@ -212,8 +205,11 @@ Instala las dependencias:
 
 ```powershell
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
+
+Usa el mismo comando `python` para instalar las dependencias y ejecutar
+THANIA; así `requests` queda instalado en el entorno correcto.
 
 Instala el modelo predeterminado de conversación en Ollama:
 
@@ -287,8 +283,6 @@ modules/
     conversación, Ollama, personalidad y clasificación de intenciones
   memory_module/
     recuerdos explícitos y recuperación semántica local
-  job_module/
-    código de búsqueda laboral conservado, pero desactivado en la aplicación
   music_module/
     reproductor, perfiles, biblioteca persistente, recomendaciones y sesiones
   interface/
@@ -315,7 +309,6 @@ La documentación técnica se encuentra en [`docs/README.md`](docs/README.md):
 - [Lanzador principal](docs/main.md)
 - [Módulo de IA](docs/modules/IA_module/README.md)
 - [Módulo de música](docs/modules/music_module/README.md)
-- [Módulo de empleo](docs/modules/job_module/README.md)
 
 ## Limitaciones conocidas
 
@@ -332,8 +325,8 @@ La documentación técnica se encuentra en [`docs/README.md`](docs/README.md):
   disponibilidad de los contenidos en las plataformas de origen.
 - Los modelos de Ollama y el programa Ollama se instalan por separado; no están
   incluidos en el código de THANIA.
-- La búsqueda de empleo permanece desactivada. Biblioteca general, adjuntos,
-  documentos y métricas todavía no están implementados en la aplicación.
+- Biblioteca general, adjuntos, documentos y métricas todavía no están
+  implementados en la aplicación.
 - El repositorio aún no incluye una configuración de empaquetado probada. Un
   ejecutable de THANIA no incluiría automáticamente Ollama, sus modelos ni el
   motor nativo de VLC.
