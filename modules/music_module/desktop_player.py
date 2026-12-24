@@ -21,6 +21,17 @@ from core.process_log import log_process
 from modules.music_module.storage.library import music_track_key
 
 
+class _SilentYDLLogger:
+    def debug(self, _message: str) -> None:
+        return
+
+    def warning(self, _message: str) -> None:
+        return
+
+    def error(self, _message: str) -> None:
+        return
+
+
 @dataclass(frozen=True)
 class Track:
     """Metadatos y URL temporal del stream de audio."""
@@ -71,6 +82,7 @@ def iter_playlist_tracks(query: str) -> Generator[Track, None, None]:
         "no_warnings": True,
         "skip_download": True,
         "extract_flat": "in_playlist",
+        "logger": _SilentYDLLogger(),
         "socket_timeout": 15,
         "retries": 1,
         "extractor_retries": 1,
@@ -78,11 +90,22 @@ def iter_playlist_tracks(query: str) -> Generator[Track, None, None]:
     skipped_entries = 0
     resolved_count = 0
     with yt_dlp.YoutubeDL(options) as downloader:
-        info = downloader.extract_info(
-            query.strip(),
-            download=False,
-            process=False,
-        )
+        try:
+            info = downloader.extract_info(
+                query.strip(),
+                download=False,
+                process=False,
+            )
+        except Exception as error:
+            detail = str(error).casefold()
+            if "sign in" in detail or "not a bot" in detail or "cookies" in detail:
+                raise LookupError(
+                    "YouTube requiere verificar el acceso o iniciar sesión "
+                    "en el navegador; no pude resolver esa playlist."
+                ) from error
+            raise LookupError(
+                "No se pudo resolver la playlist de YouTube."
+            ) from error
         if not info:
             raise LookupError("No se encontró la playlist de YouTube.")
         entries = info.get("entries")
@@ -171,6 +194,7 @@ def iter_tracks(
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
+        "logger": _SilentYDLLogger(),
         "socket_timeout": 15,
         "retries": 1,
         "extractor_retries": 1,
@@ -236,11 +260,26 @@ def iter_tracks(
                 )
             return
 
-        info = downloader.extract_info(
-            source,
-            download=False,
-            process=False,
-        )
+        try:
+            info = downloader.extract_info(
+                source,
+                download=False,
+                process=False,
+            )
+        except Exception as error:
+            detail = str(error).casefold()
+            if "sign in" in detail or "not a bot" in detail or "cookies" in detail:
+                raise LookupError(
+                    "YouTube requiere verificar el acceso o iniciar sesión "
+                    "en el navegador; intenta nuevamente o usa otro contenido."
+                ) from error
+            if "unavailable" in detail or "not available" in detail:
+                raise LookupError(
+                    "El contenido de YouTube no está disponible."
+                ) from error
+            raise LookupError(
+                "No se pudo resolver la búsqueda de YouTube."
+            ) from error
         if not info:
             raise LookupError("No se encontraron resultados.")
         entries = info.get("entries")
@@ -271,14 +310,31 @@ def iter_tracks(
                 else:
                     item = downloader.process_ie_result(item, download=False)
             except Exception as error:
-                skipped_entries += 1
-                log_process(
-                    "music",
-                    "Se omitió una entrada de playlist que no se pudo "
-                    f"resolver: {type(error).__name__}: {error}",
-                    status="WARN",
-                )
-                continue
+                detail = str(error).casefold()
+                if "requested format" in detail and item.get("_type") not in (
+                    "url",
+                    "url_transparent",
+                ):
+                    try:
+                        downloader.params["format"] = "bestaudio/best"
+                        item = downloader.process_ie_result(item, download=False)
+                    except Exception:
+                        item = None
+                elif "requested format" in detail:
+                    item = None
+                else:
+                    item = None
+                if item is not None and isinstance(item, dict):
+                    pass
+                else:
+                    skipped_entries += 1
+                    log_process(
+                        "music",
+                        "Se omitió una entrada de playlist sin formato "
+                        "reproducible.",
+                        status="WARN",
+                    )
+                    continue
             if not isinstance(item, dict):
                 skipped_entries += 1
                 continue
@@ -620,7 +676,8 @@ class PlaybackController:
             raise TypeError("La interrupción requiere una pista válida.")
         if is_long_compilation(track) and not track.longform_allowed:
             raise ValueError(
-                "La pista supera el límite musical y no fue solicitada explícitamente."
+                "La pista supera el límite musical y no fue solicitada "
+                "explícitamente."
             )
         completed = threading.Event()
         errors: list[str] = []
@@ -636,7 +693,8 @@ class PlaybackController:
             raise TypeError("Se requiere una pista válida.")
         if is_long_compilation(track) and not track.longform_allowed:
             raise ValueError(
-                "La pista supera el límite musical y no fue solicitada explícitamente."
+                "La pista supera el límite musical y no fue solicitada "
+                "explícitamente."
             )
         completed = threading.Event()
         errors: list[str] = []
@@ -1170,6 +1228,21 @@ class PlaybackController:
                 track, completed, errors = value
                 if current is not None:
                     clear_current(stop_player=True, outcome="stopped")
+                track_key = music_track_key(
+                    track.source_id,
+                    track.title,
+                    track.artist,
+                )
+                pending = deque(
+                    queued_track
+                    for queued_track in pending
+                    if music_track_key(
+                        queued_track.source_id,
+                        queued_track.title,
+                        queued_track.artist,
+                    )
+                    != track_key
+                )
                 interrupted_tracks.clear()
                 replay_track = None
                 if track_is_playable(track):

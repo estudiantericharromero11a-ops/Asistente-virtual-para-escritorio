@@ -62,6 +62,11 @@ recomendaciones por esa petición. Para eliminar canciones de la cola, usa
 `/queue remove` o `/queue clear`; vaciarla solicita confirmación si esa regla
 está activa.
 
+La implementación usa `replace_current_track()` para una pista individual:
+no limpia `pending`, conserva la playlist activa y elimina solo una entrada
+preexistente de la misma canción para evitar duplicados. Una playlist completa,
+una mezcla nueva o `queue clear` siguen siendo acciones explícitas separadas.
+
 - `/play <canción, enlace o playlist>`: una canción individual reemplaza la
   actual sin borrar las pendientes; las playlists se añaden con sus canciones.
 - `/artist <artista>`: busca hasta 4 canciones del artista de forma
@@ -408,6 +413,13 @@ comandos sin sondeo periódico; los eventos de fin y error se encolan para
 continuar la cola sin esperar al siguiente ciclo de consulta. Core mantiene el
 módulo cargado mientras haya reproducción, canciones en cola, búsquedas
 pendientes o una sesión activa que espera confirmación.
+
+## Reproductor compacto vigente
+
+El reproductor flotante conserva posición y opciones visuales y puede fijarse
+para impedir el arrastre. Banear artista, repetir/bucle y no recomendar son
+acciones independientes y no deben alterar el área de tiempo, volumen ni la
+geometría de la ventana principal.
 
 Si VLC no está instalado o el stream falla, THANIA informa el error en el chat
 y mantiene abierta la aplicación. Para errores de stream, intenta renovar una

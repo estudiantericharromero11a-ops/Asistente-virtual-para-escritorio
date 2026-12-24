@@ -310,6 +310,11 @@ class ContextoChat:
 
     def _respuesta_directa(self, texto: str) -> str | None:
         clave = ContextoChat._normalizar_cache(texto)
+        if clave in {"como estas", "como estas thania", "como esta", "como estas hoy"}:
+            return (
+                "Estoy funcionando bien y listo para ayudarte. ¿Qué quieres "
+                "hacer: conversar, buscar música o configurar la aplicación?"
+            )
         if self._afirma_ser_desarrollador(clave):
             return (
                 "Entiendo: me dices que tú estás programando THANIA. No puedo "
@@ -353,8 +358,6 @@ class ContextoChat:
             "buenas tardes thania",
             "buenas noches",
             "buenas noches thania",
-            "como estas",
-            "como estas thania",
         }
         if clave in saludos:
             return "Hola. ¿En qué puedo ayudarte?"

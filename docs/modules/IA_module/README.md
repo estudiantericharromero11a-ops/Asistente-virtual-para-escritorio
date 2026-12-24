@@ -8,6 +8,11 @@ y búsquedas de contexto por el Core. Los módulos de apoyo seleccionan
 personalidad y longitud de respuesta, y detectan controles explícitos de
 reproducción musical.
 
+El enrutador de aplicaciones conserva la separación entre conversación,
+intenciones multimedia y controles de voz. Las órdenes musicales locales se
+resuelven antes de enviar texto al chat general; las paráfrasis se traducen
+mediante el clasificador local de Ollama cuando hace falta.
+
 Al responder preguntas informativas, el contexto del chat describe los comandos
 disponibles para música, memoria y personalidad. Las preguntas sobre cómo
 encolar canciones se mantienen en el flujo conversacional en lugar de tratarse
@@ -29,11 +34,13 @@ conectarse con el servidor local de Ollama o iniciarlo, y luego crea el
 contexto. Si falla la creación del contexto, intenta detener el proceso de
 Ollama que inició antes de propagar el error. `stop()` cierra el proceso
 iniciado por THANIA, si lo hay, y conserva el contexto en memoria para una
-reactivación durante la misma sesión. El contexto se descarta al cerrar la
-aplicación; un servidor de Ollama que ya estuviera activo externamente no se
+reactivación durante la misma sesión. Las conversaciones completas se
+persisten por separado en SQLite y pueden restaurarse al iniciar o abrirse
+desde la lista lateral. Un servidor de Ollama que ya estuviera activo externamente no se
 detiene al descargar el módulo.
 
-Las operaciones son síncronas y no hay protección de concurrencia en el
+Las conversaciones se persisten en SQLite y pueden abrirse, restaurarse y
+eliminarse desde la interfaz. Las operaciones son síncronas y no hay protección de concurrencia en el
 contexto. No se garantiza seguridad entre hilos ni serialización de llamadas
 simultáneas.
 
@@ -52,6 +59,8 @@ con `{"text": fragmento}` y luego devuelve el texto acumulado. Si detecta un con
 solicitado en `{"level": int}`. En estos casos no emite fragmentos de chat. Si
 no se entrega callback de eventos, el procesamiento continúa y los eventos no
 se consumen.
+La ruta de voz entrega texto ya filtrado al callback de la aplicación; el
+módulo de voz aplica VAD, rechazo de loopback y anti-eco antes de enrutarlo.
 El proceso también informa las etapas de análisis, generación y finalización
 en la consola mediante el [formato común de procesos](../../core/process_log.md).
 

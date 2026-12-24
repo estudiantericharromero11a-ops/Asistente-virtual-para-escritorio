@@ -38,6 +38,8 @@ class ChatRouter:
         self._conversation_store = conversation_store
         self._active_conversation_id: str | None = None
         self._music_queue_requested: Callable[[], None] | None = None
+        self._music_queue_hidden: Callable[[], None] | None = None
+        self._music_settings_requested: Callable[[], None] | None = None
         self._music_player_requested: Callable[[], None] | None = None
         self._music_player_hidden: Callable[[], None] | None = None
 
@@ -62,24 +64,38 @@ class ChatRouter:
         """Conecta la orden de ocultar el reproductor gráfico."""
         self._music_player_hidden = callback
 
+    def set_music_queue_hidden_callback(
+        self,
+        callback: Callable[[], None] | None,
+    ) -> None:
+        self._music_queue_hidden = callback
+
+    def set_music_settings_requested_callback(
+        self,
+        callback: Callable[[], None] | None,
+    ) -> None:
+        self._music_settings_requested = callback
+
     def enviar(
         self,
         texto: str,
         mostrar: Callable[[str], None],
+        *,
+        source: str = "text",
     ) -> ModuleResponse:
         """Resuelve comandos locales o envía el mensaje al módulo de IA."""
         if es_comando_silencio(texto):
             response = self._pause_music_for_silence(mostrar)
             if response is not None:
                 return response
-            return self._dispatch_ai_chat(texto, mostrar)
+            return self._dispatch_ai_chat(texto, mostrar, source)
 
         respuesta_comando = self._dispatch_music_command(texto, mostrar)
         if respuesta_comando is not None:
             self._registrar_turno_musical(texto, respuesta_comando)
             return respuesta_comando
 
-        return self._dispatch_ai_chat(texto, mostrar)
+        return self._dispatch_ai_chat(texto, mostrar, source)
 
     def enviar_comando_musica(
         self,
@@ -96,6 +112,7 @@ class ChatRouter:
         self,
         texto: str,
         mostrar: Callable[[str], None],
+        source: str = "text",
     ) -> ModuleResponse:
         return self._core.dispatch(
             "ia",
@@ -452,11 +469,15 @@ class ChatRouter:
         if command is None:
             return None
         if command.action == "settings_help":
-            response_text = (
-                "Los valores de mezcla y sesión se consultan y configuran en "
-                "«Ajustes de música»; el chat no los cambia. No cambié ningún "
-                "valor."
-            )
+            if self._music_settings_requested is None:
+                response_text = (
+                    "Los valores de mezcla y sesión se consultan y configuran en "
+                    "«Ajustes de música»; el chat no los cambia. No cambié ningún "
+                    "valor."
+                )
+            else:
+                self._music_settings_requested()
+                response_text = "Ajustes de música abiertos."
             mostrar(response_text)
             return ModuleResponse({"text": response_text})
         if (
@@ -709,6 +730,12 @@ class ChatRouter:
             response_text = self._require_text(response, "música")
             if self._music_queue_requested is not None:
                 self._music_queue_requested()
+        elif command.action == "queue_close":
+            if self._music_queue_hidden is None:
+                response_text = "El panel de la cola no está conectado."
+            else:
+                self._music_queue_hidden()
+                response_text = "Cola cerrada."
         elif command.action == "player_show":
             if self._music_player_requested is None:
                 response_text = (
@@ -775,6 +802,15 @@ class ChatRouter:
                 ),
             )
             response_text = self._require_text(response, "música")
+            if (
+                response.payload.get("confirmation_required") is True
+                and self._core.is_module_active("voz")
+            ):
+                self._core.dispatch(
+                    "voz",
+                    ModuleRequest("mark_confirmation", {"seconds": 15}),
+                    log_request=False,
+                )
         elif command.action == "play_next":
             payload: dict[str, object] = {"source": command.argument}
             if command.mode != "taste" or _allows_longform_playback(

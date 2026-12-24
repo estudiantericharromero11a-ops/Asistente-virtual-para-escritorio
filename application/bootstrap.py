@@ -50,6 +50,30 @@ def main() -> None:
         music_status_callback=music_status,
         music_preferences_provider=router.music_preferences,
         conversation_store=conversation_store,
+        voice_utterance_callback=lambda text: (
+            chat_ui_ref["value"].solicitar_entrada_voz(text)
+            if chat_ui_ref["value"] is not None
+            else None
+        ),
+        voice_status_callback=lambda status: (
+            chat_ui_ref["value"].actualizar_estado_voz(status)
+            if chat_ui_ref["value"] is not None
+            else None
+        ),
+        voice_command_callback=lambda command, text: (
+            chat_ui_ref["value"].solicitar_orden_voz(
+                {
+                    "kind": command.kind,
+                    "action": command.action,
+                    "argument": command.argument,
+                    "clarification": command.clarification,
+                    "confidence": command.confidence,
+                },
+                text,
+            )
+            if chat_ui_ref["value"] is not None
+            else None
+        ),
     )
 
     def detener_generacion() -> ModuleResponse:
@@ -142,6 +166,17 @@ def main() -> None:
             music_settings_provider=router.music_behavior_settings,
             music_settings_setter=router.update_music_behavior_settings,
             music_library_provider=router.music_library_state,
+            voice_settings_setter=lambda settings: core.dispatch(
+                "voz",
+                ModuleRequest(
+                    "set_settings",
+                    {"settings": dict(settings)},
+                ),
+            ),
+            voice_test_provider=lambda: core.dispatch(
+                "voz",
+                ModuleRequest("test_microphone"),
+            ),
         )
         chat_ui_ref["value"] = chat_ui
         router.set_music_queue_requested_callback(
@@ -153,6 +188,13 @@ def main() -> None:
         router.set_music_player_hidden_callback(
             chat_ui.solicitar_ocultar_reproductor_musica
         )
+        router.set_music_queue_hidden_callback(
+            chat_ui.solicitar_ocultar_cola_musica
+        )
+        router.set_music_settings_requested_callback(
+            chat_ui.solicitar_mostrar_ajustes_musica
+        )
+        core.dispatch("voz", ModuleRequest("get_settings"))
         print_stage(3, 3, "THANIA está lista")
         log_process(
             "application",

@@ -5,10 +5,9 @@ con inteligencia artificial y capacidades multimedia. Está construido en
 Python y busca que el usuario pueda conversar con un modelo ejecutado en su
 propio equipo, sin depender de una API de IA externa.
 
-El proyecto se encuentra en una **fase de desarrollo activa**, cercana a un
-MVP funcional. Las funciones principales ya están implementadas, pero todavía
-hay áreas preparadas en la interfaz y módulos que requieren más pruebas,
-pulido y nuevas capacidades.
+El proyecto se encuentra en una fase activa de MVP avanzado. Los módulos de
+chat, memoria, música, voz e interfaz están integrados; las capacidades siguen
+en evolución y pueden requerir Ollama, VLC, Internet y permisos de audio.
 
 ## Estado del proyecto
 
@@ -21,8 +20,8 @@ Actualmente disponible:
 - Modelos de conversación, clasificación y embeddings seleccionables desde la
   interfaz entre los modelos instalados localmente en Ollama.
 - Respuestas por streaming en la interfaz.
-- Contexto de conversación durante la sesión; el historial completo no se
-  conserva al cerrar la aplicación.
+- Conversaciones persistentes localmente en SQLite, con historial, apertura,
+  selección y eliminación desde la interfaz.
 - Personalidad automática y estilos configurables.
 - Ajuste automático de la extensión de las respuestas.
 - Nuevas conversaciones y cancelación de la generación.
@@ -37,6 +36,8 @@ Actualmente disponible:
 - Recuerdos personales guardados localmente y recuperados por similitud.
 - Arquitectura modular coordinada por un Core central.
 - Registro de actividad y etapas del proceso en consola.
+- Entrada de voz local activada por «Thania», con ajustes de micrófono,
+  idioma, TTS, VAD y monitorización de voz a tiempo real.
 
 Capacidades mostradas en la interfaz pero todavía no implementadas:
 
@@ -78,8 +79,8 @@ THANIA puede guardar recuerdos que indiques explícitamente, buscarlos por
 significado y añadir los más relevantes al contexto de una respuesta. Los
 recuerdos se guardan en `%USERPROFILE%\.thania\memory.sqlite3`; no se suben a
 un servicio externo. El archivo SQLite no está cifrado: no guardes contraseñas
-ni datos altamente sensibles. El historial completo de chat todavía no se
-conserva entre ejecuciones.
+ni datos altamente sensibles. Las conversaciones se conservan localmente en
+SQLite y pueden abrirse o eliminarse desde la barra lateral.
 
 ```text
 /memoria recordar Prefiero respuestas breves y directas.
@@ -117,6 +118,12 @@ búsquedas normales; para escucharlas hay que pedirlas explícitamente. También
 puedes dar instrucciones como «no recomiendes esta canción» o «no pongas más a
 [artista]» para ajustar lo que se recomienda.
 
+Una petición individual como «reproduce to sweet» sustituye la pista actual,
+pero conserva la cola y la playlist activa. Si la canción ya estaba pendiente,
+se mueve al actual sin duplicarla. Al terminar, continúa con la siguiente
+canción pendiente. Limpiar la cola o iniciar una playlist completa son acciones
+separadas y solo se ejecutan cuando se solicitan explícitamente.
+
 Desde la barra lateral, **Ajustes de música** —debajo de **Ajustes de
 interfaz**— abre el panel de reproducción, cola e historial, perfiles,
 preferencias, sesiones y biblioteca musical. El botón del reproductor en ese
@@ -143,6 +150,32 @@ se leen metadatos públicos y cada título se resuelve como búsqueda de YouTube
 no se reproduce directamente el catálogo protegido de Spotify. Consulta la
 [guía del módulo de música](docs/modules/music_module/README.md) para los
 comandos, las reglas y las limitaciones detalladas.
+
+### Voz
+
+THANIA puede escuchar órdenes por micrófono desde **Ajustes de voz**. Puedes
+elegir varias entradas, una entrada principal, apodos de activación, español,
+inglés o el modo combinado **Español + English (mezclado)**. La escucha está
+desactivada por defecto y solo acepta frases que pasan la activación por nombre
+o apodo. Faster-Whisper procesa el reconocimiento localmente a 16 kHz mono;
+el audio no se guarda en disco ni se envía a una API externa.
+También incluye VAD local, supresión configurable de ruido, exclusión de
+entradas loopback/sistema, prueba de micrófono y **Monitorear voz a tiempo
+real** con volumen independiente. Cuando hay música activa, aumenta el umbral
+de voz y descarta eco coincidente con título o artista, salvo controles
+explícitos como «Thania pausa» o «stop».
+
+Ejemplos:
+
+```text
+Thania, volumen al treinta
+Thania, abre los ajustes de música
+Thania, abre la cola de canciones
+Thania, play Blinding Lights
+```
+
+Las acciones destructivas siempre requieren confirmación explícita por voz.
+Consulta la [guía del módulo de voz](docs/modules/voice_module/README.md).
 
 ### Arquitectura modular
 
@@ -177,6 +210,8 @@ al cerrar THANIA, solo se detiene el servidor si lo inició la aplicación.
 - Ollama con modelos locales seleccionables desde la interfaz
 - Modelo de embeddings local (memoria semántica, opcional)
 - `requests` para comprobar el servidor local
+- Faster-Whisper y sounddevice para reconocimiento de voz local
+- pyttsx3 opcional para lectura de respuestas
 
 ## Requisitos
 
@@ -287,6 +322,8 @@ modules/
     reproductor, perfiles, biblioteca persistente, recomendaciones y sesiones
   interface/
     chat Tkinter, reproductor compacto y ventanas de ajustes
+  voice_module/
+    captura, reconocimiento, activación, apodos y configuración de voz
   model_settings.py
     preferencias locales de modelos Ollama por función
 
@@ -309,6 +346,7 @@ La documentación técnica se encuentra en [`docs/README.md`](docs/README.md):
 - [Lanzador principal](docs/main.md)
 - [Módulo de IA](docs/modules/IA_module/README.md)
 - [Módulo de música](docs/modules/music_module/README.md)
+- [Módulo de voz](docs/modules/voice_module/README.md)
 
 ## Limitaciones conocidas
 
@@ -316,9 +354,10 @@ La documentación técnica se encuentra en [`docs/README.md`](docs/README.md):
 - La API de Ollama debe estar disponible en `http://localhost:11434`.
 - El arranque puede tardar mientras Ollama carga el modelo de conversación
   seleccionado.
-- La conversación no conserva el historial completo entre ejecuciones; la
-  memoria persistente solo guarda lo que se solicita expresamente con
-  `/memoria recordar`. Los datos musicales sí se guardan por perfil en SQLite.
+- Las conversaciones se guardan localmente en SQLite; eliminar o reemplazar
+  la base elimina su historial. La memoria personal solo guarda datos que se
+  solicitan expresamente con `/memoria recordar`. Los datos musicales también
+  se guardan por perfil en SQLite.
 - SQLite no cifra las bases locales. No guardes contraseñas ni información
   altamente sensible en la memoria o biblioteca musical.
 - La búsqueda y reproducción musical dependen de Internet, yt-dlp, VLC y de la

@@ -30,6 +30,11 @@ solo cuando se selecciona esa familia. Otros modelos reciben el texto sin esos
 prefijos específicos. Las consultas de más de 2000 caracteres se recortan para
 respetar el límite de entrada del modelo.
 
+La documentación vigente conserva el contrato de `Core` y la separación entre
+memoria semántica, conversaciones SQLite y datos musicales por perfil. La
+memoria no recibe audio de voz ni estado del reproductor; esos datos se
+procesan en sus módulos correspondientes.
+
 Si el modelo no está disponible, los comandos que necesiten embeddings
 informan el error; la conversación normal continúa sin recuerdos cuando falla
 la recuperación automática. Se buscan como máximo tres recuerdos con una
@@ -63,8 +68,10 @@ reutilizan. `/memoria reindexar` fuerza la regeneración para el modelo actual;
 calcula todos los vectores antes de actualizar la base, por lo que un error de
 Ollama no deja un reindexado parcial.
 
-El historial completo de mensajes no se persiste en este prototipo. Los
-recuerdos pueden listarse y borrarse desde el chat; eliminar o reemplazar la
+El historial completo de mensajes se gestiona aparte de los recuerdos:
+las conversaciones se guardan en su propia base SQLite y pueden abrirse o
+eliminarse desde la interfaz. Los recuerdos pueden listarse y borrarse desde el
+chat; eliminar o reemplazar la
 base también elimina todos los recuerdos.
 
 ## Contrato del Core

@@ -109,26 +109,19 @@ class InterfaceSettingsTests(unittest.TestCase):
         ui.lista_chats.curselection.return_value = (0,)
         ui.root = Mock()
         ui._actualizar_estado_botones = Mock()
-        worker = Mock()
+        ui.cola = Mock()
+        ui.borrar_conversacion.return_value = {"id": None, "title": "Nueva conversación", "messages": []}
 
         with (
             patch(
                 "modules.interface.chat_ui.messagebox.askyesno",
                 return_value=True,
-            ),
-            patch(
-                "modules.interface.chat_ui.threading.Thread",
-                return_value=worker,
-            ) as thread,
+            )
         ):
             ui.eliminar_conversacion()
 
-        thread.assert_called_once_with(
-            target=ui._borrar_conversacion_guardada,
-            args=("older",),
-            daemon=True,
-        )
-        worker.start.assert_called_once_with()
+        ui.borrar_conversacion.assert_called_once_with("older")
+        ui.cola.put.assert_called_once()
 
     def test_delete_without_selection_targets_active_conversation(self) -> None:
         ui = object.__new__(ChatUI)
@@ -143,26 +136,19 @@ class InterfaceSettingsTests(unittest.TestCase):
         ui.lista_chats.curselection.return_value = ()
         ui.root = Mock()
         ui._actualizar_estado_botones = Mock()
-        worker = Mock()
+        ui.cola = Mock()
+        ui.borrar_conversacion.return_value = {"id": None, "title": "Nueva conversación", "messages": []}
 
         with (
             patch(
                 "modules.interface.chat_ui.messagebox.askyesno",
                 return_value=True,
-            ),
-            patch(
-                "modules.interface.chat_ui.threading.Thread",
-                return_value=worker,
-            ) as thread,
+            )
         ):
             ui.eliminar_conversacion()
 
-        thread.assert_called_once_with(
-            target=ui._borrar_conversacion_guardada,
-            args=("active",),
-            daemon=True,
-        )
-        worker.start.assert_called_once_with()
+        ui.borrar_conversacion.assert_called_once_with("active")
+        ui.cola.put.assert_called_once()
 
     def test_restoring_chat_displays_turns_and_refreshes_other_chats(self) -> None:
         ui = object.__new__(ChatUI)
@@ -2370,8 +2356,10 @@ class InterfaceSettingsTests(unittest.TestCase):
             font_style=ui.preferencias["font_style"],
             corner_scale=ui.preferencias["music_player_corner_scale"],
             always_on_top=ui.preferencias["music_player_always_on_top"],
+            locked=False,
             position=None,
             on_position_change=ui._guardar_posicion_reproductor_musica,
+            on_locked_change=ui._guardar_bloqueo_reproductor_musica,
             window_geometry_manager=None,
         )
 
@@ -2499,6 +2487,16 @@ class InterfaceSettingsTests(unittest.TestCase):
             ui.preferencias["music_player_position"],
             {"x": 310, "y": 420},
         )
+        ui._programar_guardado.assert_called_once_with()
+
+    def test_music_player_lock_callback_persists_locked_state(self) -> None:
+        ui = object.__new__(ChatUI)
+        ui.preferencias = {"music_player_locked": False}
+        ui._programar_guardado = Mock()
+
+        ui._guardar_bloqueo_reproductor_musica(True)
+
+        self.assertTrue(ui.preferencias["music_player_locked"])
         ui._programar_guardado.assert_called_once_with()
 
     def test_music_control_reports_router_errors(self) -> None:

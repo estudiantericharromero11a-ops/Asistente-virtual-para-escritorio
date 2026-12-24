@@ -2908,6 +2908,65 @@ class MusicControllerTests(unittest.TestCase):
         self.assertTrue(received_options[0]["noplaylist"])
         self.assertEqual([track.title for track in tracks], ["Canción del artista"])
 
+    def test_to_sweet_search_resolves_stream_without_download(self) -> None:
+        calls: list[tuple[str, bool, bool]] = []
+
+        class FakeDownloader:
+            def __init__(self, _options: dict[str, object]) -> None:
+                return None
+
+            def __enter__(self) -> "FakeDownloader":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def extract_info(
+                self,
+                source: str,
+                *,
+                download: bool,
+                process: bool = True,
+            ) -> dict[str, object]:
+                calls.append((source, download, process))
+                if source.startswith("ytsearch"):
+                    return {
+                        "entries": [
+                            {
+                                "_type": "url",
+                                "url": "https://www.youtube.com/watch?v=too-sweet",
+                            }
+                        ]
+                    }
+                return {
+                    "title": "Hozier - Too Sweet",
+                    "duration": 248,
+                    "url": "https://stream.example/too-sweet",
+                }
+
+        fake_module = ModuleType("yt_dlp")
+        fake_module.YoutubeDL = FakeDownloader
+        with patch.dict("sys.modules", {"yt_dlp": fake_module}):
+            tracks = list(iter_tracks("to sweet", result_limit=1))
+
+        self.assertEqual(
+            calls,
+            [
+                ("ytsearch1:to sweet", False, False),
+                ("https://www.youtube.com/watch?v=too-sweet", False, True),
+            ],
+        )
+        self.assertEqual(
+            tracks,
+            [
+                Track(
+                    "Hozier - Too Sweet",
+                    248.0,
+                    "https://stream.example/too-sweet",
+                )
+            ],
+        )
+
     def test_youtube_playlist_resolves_all_reproducible_entries(self) -> None:
         received_options: list[dict[str, object]] = []
         resolved_sources: list[str] = []
@@ -3614,6 +3673,8 @@ class MusicControllerTests(unittest.TestCase):
             ),
         )
 
+        library = MusicLibrary(":memory:")
+        library.open()
         with patch.dict("sys.modules", {"vlc": fake_vlc}):
             playback = PlaybackController(on_status=lambda _message: None)
             try:
@@ -3646,6 +3707,19 @@ class MusicControllerTests(unittest.TestCase):
                     state["queued"],
                     ["Primera pendiente", "Segunda pendiente"],
                 )
+                library.save_playback_session(state)
+                saved = library.load_playback_session()
+                self.assertEqual(
+                    [
+                        item["title"]
+                        for item in saved["queued_tracks"]
+                    ],
+                    ["Primera pendiente", "Segunda pendiente"],
+                )
+                self.assertEqual(
+                    saved["current_track"]["title"],
+                    "Solicitada",
+                )
 
                 callbacks[1](None)
                 deadline = time.monotonic() + 2
@@ -3658,6 +3732,55 @@ class MusicControllerTests(unittest.TestCase):
                     state = playback.snapshot()
                 self.assertEqual(state["title"], "Primera pendiente")
                 self.assertEqual(state["queued"], ["Segunda pendiente"])
+            finally:
+                playback.close()
+                library.close()
+
+    def test_replace_current_moves_existing_queue_track_without_duplicate(
+        self,
+    ) -> None:
+        player = Mock()
+        player.play.return_value = 0
+        player.get_time.return_value = 0
+        player.event_manager.return_value = Mock()
+        instance = Mock()
+        instance.media_player_new.return_value = player
+        fake_vlc = SimpleNamespace(
+            Instance=Mock(return_value=instance),
+            EventType=SimpleNamespace(
+                MediaPlayerEndReached=1,
+                MediaPlayerEncounteredError=2,
+            ),
+        )
+
+        with patch.dict("sys.modules", {"vlc": fake_vlc}):
+            playback = PlaybackController(on_status=lambda _message: None)
+            try:
+                playback.add_tracks(
+                    [
+                        Track("Actual", 120, "https://stream.test/current"),
+                        Track("B", 90, "https://stream.test/b"),
+                        Track("C", 80, "https://stream.test/c"),
+                        Track(
+                            "D",
+                            100,
+                            "https://stream.test/d",
+                            source_id="d",
+                        ),
+                    ]
+                )
+                playback.replace_current_track(
+                    Track(
+                        "D",
+                        100,
+                        "https://stream.test/d-resolved",
+                        source_id="d",
+                    )
+                )
+
+                state = playback.snapshot()
+                self.assertEqual(state["title"], "D")
+                self.assertEqual(state["queued"], ["B", "C"])
             finally:
                 playback.close()
 

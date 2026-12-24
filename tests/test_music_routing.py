@@ -98,6 +98,27 @@ class MusicRoutingTests(unittest.TestCase):
         self.assertEqual(core.dispatch.call_args.args[1].action, "enqueue")
         self.assertEqual(messages, ["Buscando."])
 
+    def test_reproduce_to_sweet_routes_to_music_module(self) -> None:
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse({"text": "Buscando."})
+        messages: list[str] = []
+
+        ChatRouter(core).enviar("reproduce to sweet", messages.append)
+
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest(
+                "enqueue",
+                {
+                    "source": "to sweet",
+                    "single_track": True,
+                    "allow_longform": True,
+                    "interrupt_current": True,
+                },
+            ),
+        )
+        self.assertEqual(messages, ["Buscando."])
+
     def test_silence_phrase_pauses_active_music_without_touching_queue(self) -> None:
         core = Mock()
         core.is_module_active.return_value = True
@@ -2098,6 +2119,68 @@ class MusicRoutingTests(unittest.TestCase):
             chat_ollama.call_args.kwargs["messages"][1]["content"],
             "staring de tipiling rock",
         )
+
+    @patch(
+        "modules.IA_module.intent_classifier.chat_ollama",
+        return_value={
+            "message": {
+                "content": (
+                    '{"intent":"play_music","query":"Too Sweet Hozier",'
+                    '"track":"Too Sweet","artist":"Hozier"}'
+                )
+            }
+        },
+    )
+    def test_ollama_paraphrase_routes_to_music_module(
+        self,
+        chat_ollama: Mock,
+    ) -> None:
+        prompt = "pon esa canción de Hozier que suena dulce"
+        intent = detectar_intencion_media(prompt, model="classifier-model")
+        core = Mock()
+        core.dispatch.return_value = ModuleResponse({"text": "Buscando."})
+        messages: list[str] = []
+
+        ChatRouter(core)._handle_ai_event(
+            ModuleEvent(
+                "ia",
+                "music.enqueue",
+                {
+                    "query": intent.query,
+                    "track": intent.track,
+                    "artist": intent.artist,
+                    "single_track": intent.single_track,
+                },
+            ),
+            messages.append,
+            requested_text=prompt,
+        )
+
+        self.assertEqual(
+            intent,
+            MediaIntent(
+                "play_music",
+                "Too Sweet Hozier",
+                track="Too Sweet",
+                artist="Hozier",
+                single_track=True,
+            ),
+        )
+        core.dispatch.assert_called_once_with(
+            "musica",
+            ModuleRequest(
+                "enqueue",
+                {
+                    "source": "Too Sweet Hozier",
+                    "single_track": True,
+                    "allow_longform": True,
+                    "interrupt_current": True,
+                    "use_preferences": False,
+                },
+            ),
+        )
+        self.assertEqual(messages, ["Buscando."])
+        chat_ollama.assert_called_once()
 
     @patch("modules.IA_module.intent_classifier.chat_ollama")
     def test_music_how_to_question_is_left_for_chat(

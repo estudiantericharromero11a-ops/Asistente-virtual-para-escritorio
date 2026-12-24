@@ -53,6 +53,7 @@ def default_settings() -> dict[str, Any]:
         "font_style": "Normal",
         "music_player_corner_scale": 2,
         "music_player_always_on_top": True,
+        "music_player_locked": False,
         "music_player_position": None,
         "numbers_same_as_primary": True,
         "on_primary_auto": True,
@@ -172,6 +173,12 @@ def validate_settings(value: object) -> dict[str, Any]:
     )
     if not isinstance(music_player_always_on_top, bool):
         raise ValueError("'music_player_always_on_top' debe ser booleano")
+    music_player_locked = value.get(
+        "music_player_locked",
+        defaults["music_player_locked"],
+    )
+    if not isinstance(music_player_locked, bool):
+        raise ValueError("'music_player_locked' debe ser booleano")
 
     music_player_position = value.get(
         "music_player_position",
@@ -238,6 +245,7 @@ def validate_settings(value: object) -> dict[str, Any]:
         "font_style": style,
         "music_player_corner_scale": music_player_corner_scale,
         "music_player_always_on_top": music_player_always_on_top,
+        "music_player_locked": music_player_locked,
         "music_player_position": music_player_position,
         "numbers_same_as_primary": numbers_same,
         "on_primary_auto": on_primary_auto,

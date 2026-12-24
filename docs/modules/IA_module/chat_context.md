@@ -87,7 +87,8 @@ La aplicación guarda cada turno completo en
 `~/.thania/conversations.sqlite3`, en una base SQLite local independiente de la
 memoria semántica. Al iniciar, THANIA restaura la conversación más reciente; la
 lista lateral permite abrir otra conversación guardada o eliminarla tras pedir
-confirmación. El título evita saludos genéricos y se actualiza al aparecer el
+confirmación. El borrado se valida desde la interfaz y se ejecuta por el
+adaptador/ruta correspondiente. El título evita saludos genéricos y se actualiza al aparecer el
 primer tema reconocible; las conversaciones antiguas con títulos de saludo se
 ajustan al mostrar el historial. «Nuevo chat» crea un contexto separado. Las
 conversaciones no se mezclan entre sí y `/memoria` sigue guardando datos

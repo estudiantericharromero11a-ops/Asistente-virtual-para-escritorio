@@ -136,7 +136,7 @@ _SHOW_PLAYER = re.compile(
     re.IGNORECASE,
 )
 _HIDE_PLAYER = re.compile(
-    r"^(?:cierra|cerrar|oculta|ocultar|esconde|esconder)\s+"
+    r"^(?:cierra|cerrar|oculta|ocultar|esconde|esconder|sierra|serra)\s+"
     r"(?:el\s+)?reproductor(?:\s+de)?(?:\s+musica)?\s*[.!?]*$",
     re.IGNORECASE,
 )
@@ -412,7 +412,9 @@ _COMPOUND_MUSIC_CUES = frozenset(
     }
 )
 _ASSISTANT_PREFIX = re.compile(
-    r"^(?:oye\s+)?thania(?:[,;:]\s*|\s+)",
+    r"^(?:(?:oye|hey|hola)\s+)?"
+    r"(?:thania|tania|tanya|t[aá]nia|than[ií]a)"
+    r"(?:[,;:.]?\s*)",
     re.IGNORECASE,
 )
 _TASTE_WORDS = re.compile(
@@ -621,6 +623,11 @@ _LIST_QUEUE = re.compile(
     r"(?:sonando|suenan|reproduciendo|reproduci[eé]ndose|escuchando))?"
     r"(?:\s+en\s+reproducci[oó]n)?"
     r"\s*[.!?]*$|^qu[eé]\s+sigue\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_CLOSE_QUEUE = re.compile(
+    r"^(?:cierra|oculta|esconde)\s+(?:(?:el|la|los|las)\s+)?"
+    r"(?:cola|lista|listado)\b.*[.!?]*$",
     re.IGNORECASE,
 )
 _QUEUE_ADD = re.compile(
@@ -1163,6 +1170,8 @@ def _interpret_music_text_rules(text: str) -> MusicCommand | None:
 
     if _LIST_QUEUE.fullmatch(normalized):
         return MusicCommand("queue_list")
+    if _CLOSE_QUEUE.fullmatch(normalized):
+        return MusicCommand("queue_close")
     match = _QUEUE_ADD.fullmatch(normalized)
     if match is not None:
         group = 1 if match.group(1) is not None else 2

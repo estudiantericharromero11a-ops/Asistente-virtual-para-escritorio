@@ -126,3 +126,20 @@ THANIA en la barra lateral, junto a sus respuestas y como icono de ventana.
 
 Los botones **Enviar** y **Detener** ajustan sus etiquetas al ancho de la
 ventana y cambian de apariencia según si hay una respuesta activa.
+
+## Ajustes de voz
+
+**Ajustes de voz** usa el tema y la tipografía activos y ofrece una ventana
+desplazable. Permite seleccionar varias entradas de audio, una entrada
+principal, apodos de activación, idioma, TTS, supresión de ruido,
+monitoreo de voz a tiempo real y prueba de micrófono. La opción visible se
+llama **Monitorear voz a tiempo real** y usa el volumen de monitorización
+propio; no cambia el volumen maestro ni el volumen de VLC.
+
+## Reproductor compacto
+
+El reproductor flotante conserva posición y opciones visuales. Puede fijarse
+para impedir el arrastre y sigue la paleta/tipografía de THANIA. Los controles
+de banear artista, repetir/bucle y no recomendar están separados de la barra
+de tiempo y volumen para no alterar su geometría. Las acciones se mantienen
+dentro del diseño compacto sin cambiar el tamaño de la ventana principal.

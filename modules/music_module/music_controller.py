@@ -144,6 +144,7 @@ class ThaniaMusicController:
         self._suppressed_history_track_keys: set[str] = set()
         self._active_history_track_key = ""
         self._status_lock = threading.Lock()
+        self._last_status_message: tuple[str, float] | None = None
         self._session_manager = MusicSessionManager(
             self._on_session_limit_reached,
         )
@@ -4814,6 +4815,37 @@ class ThaniaMusicController:
             if self._closed:
                 return
         with self._status_lock:
+            now = time.monotonic()
+            if (
+                "sign in" in message.casefold()
+                or "requested format" in message.casefold()
+                or "cookies" in message.casefold()
+                or "no está disponible" in message.casefold()
+                or "no se pudo obtener un formato" in message.casefold()
+            ):
+                friendly = (
+                    "YouTube no pudo reproducir ese contenido: puede estar "
+                    "eliminado, privado o bloqueado temporalmente. Prueba otra "
+                    "canción o búsqueda."
+                )
+                if (
+                    self._last_status_message is not None
+                    and self._last_status_message[0] == friendly
+                    and now - self._last_status_message[1] < 15
+                ):
+                    return
+                self._last_status_message = (friendly, now)
+                callback = self._status_callback
+                if callback is not None:
+                    callback(friendly)
+                return
+            if (
+                self._last_status_message is not None
+                and self._last_status_message[0] == message
+                and now - self._last_status_message[1] < 8
+            ):
+                return
+            self._last_status_message = (message, now)
             callback = self._status_callback
         if callback is not None:
             callback(message)

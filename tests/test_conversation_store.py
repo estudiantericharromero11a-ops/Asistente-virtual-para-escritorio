@@ -1,6 +1,7 @@
 """Pruebas del almacenamiento local de conversaciones."""
 
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -44,6 +45,18 @@ class ConversationStoreTests(unittest.TestCase):
                 {"role": "assistant", "content": "Claro. ¿Para qué puesto?"},
             ),
         )
+
+    def test_delete_can_run_from_a_worker_thread(self) -> None:
+        conversation = self.store.create()
+        result: list[bool] = []
+        worker = threading.Thread(
+            target=lambda: result.append(self.store.delete(conversation.id))
+        )
+        worker.start()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result, [True])
+        self.assertIsNone(self.store.load(conversation.id))
 
     def test_greeting_title_is_replaced_by_the_first_real_topic(self) -> None:
         conversation = self.store.create()

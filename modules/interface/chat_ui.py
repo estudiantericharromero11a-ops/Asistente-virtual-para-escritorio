@@ -157,6 +157,10 @@ class ChatUI:
         enviar_comando_musica: (
             Callable[[str, Callable[[str], None]], object] | None
         ) = None,
+        voice_settings_setter: (
+            Callable[[Mapping[str, object]], object] | None
+        ) = None,
+        voice_test_provider: Callable[[], object] | None = None,
     ) -> None:
         """Crea la ventana, sus controles y la conversación inicial.
 
@@ -192,6 +196,8 @@ class ChatUI:
         self.abrir_conversacion = abrir_conversacion
         self.borrar_conversacion = borrar_conversacion
         self.enviar_comando_musica = enviar_comando_musica
+        self.voice_settings_setter = voice_settings_setter
+        self.voice_test_provider = voice_test_provider
         self.detener_generacion = detener_generacion
         self.iniciar_generacion = iniciar_generacion
         self.music_state_provider = music_state_provider
@@ -245,6 +251,7 @@ class ChatUI:
         self._dialogo_modelos: ModelSettingsDialog | None = None
         self._dialogo_musica: MusicPlayerDialog | None = None
         self._dialogo_ajustes_musica: MusicSettingsDialog | None = None
+        self._dialogo_ajustes_voz = None
         self._muestras_color: dict[str, tk.Frame] = {}
         self._selector_paleta: tk.Menubutton | None = None
         self._selector_fuente: ttk.Combobox | None = None
@@ -435,7 +442,7 @@ class ChatUI:
             font=(_FUENTE, 9),
             anchor="w",
             padx=10,
-            pady=9,
+            pady=6,
         )
         self.boton_modelos.pack(
             side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 0)
@@ -451,9 +458,25 @@ class ChatUI:
             font=(_FUENTE, 9),
             anchor="w",
             padx=10,
-            pady=9,
+            pady=6,
         )
         self.boton_ajustes_musica.pack(
+            side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 0)
+        )
+
+        self.boton_ajustes_voz = self._crear_boton(
+            self.lateral,
+            "🎙   Ajustes de voz",
+            self.mostrar_ajustes_voz,
+            bg=_COLORES["sidebar"],
+            fg=_COLORES["muted"],
+            active_bg=_COLORES["surface_alt"],
+            font=(_FUENTE, 9),
+            anchor="w",
+            padx=10,
+            pady=6,
+        )
+        self.boton_ajustes_voz.pack(
             side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 0)
         )
 
@@ -467,7 +490,7 @@ class ChatUI:
             font=(_FUENTE, 9),
             anchor="w",
             padx=10,
-            pady=9,
+            pady=6,
         )
         self.boton_ajustes.pack(
             side=tk.BOTTOM, fill=tk.X, padx=10, pady=(0, 10)
@@ -842,6 +865,14 @@ class ChatUI:
                 font_scale=self.preferencias["font_scale"],
                 font_style=self.preferencias["font_style"],
             )
+        if getattr(self, "_dialogo_ajustes_voz", None) is not None:
+            voice_dialog = self._dialogo_ajustes_voz
+            if voice_dialog.window.winfo_exists():
+                voice_dialog.apply_theme(
+                    self.tema.colors,
+                    font_family=self.preferencias["font_family"],
+                    font_scale=self.preferencias["font_scale"],
+                )
         if hasattr(self, "entrada"):
             color_entrada = (
                 "muted" if self._placeholder_activo else "text"
@@ -1040,6 +1071,100 @@ class ChatUI:
         """Encola la apertura de la cola para ejecutarla en el hilo de Tk."""
         self.cola.put(("open_music_queue", None))
 
+    def solicitar_entrada_voz(self, text: str) -> None:
+        """Entrega una transcripción aceptada al hilo de Tk."""
+        self.cola.put(("voice_input", text))
+
+    def _iniciar_mensaje_voz(self, texto: str) -> None:
+        """Inicia una conversación de voz usando el mismo streaming que texto."""
+        if self._cerrando or self._iniciando:
+            return
+        if self.ocupado:
+            self.mostrar_notificacion(
+                "Todavía estoy terminando una respuesta. Repite la frase."
+            )
+            return
+        if self.iniciar_generacion is not None:
+            self.iniciar_generacion()
+        self.ocupado = True
+        self._generacion_cancelada = False
+        self._actualizar_estado_botones()
+        self._agregar_mensaje(
+            "user",
+            f"🎙 {texto}",
+            auto_scroll=self.preferencias["scroll_on_user_message"],
+        )
+        self._texto_respuesta = ""
+        self._etiqueta_respuesta = self._agregar_mensaje(
+            "assistant",
+            "",
+            auto_scroll=False,
+        )
+        self._worker = threading.Thread(
+            target=self._ejecutar,
+            args=(texto, "voice"),
+            daemon=True,
+        )
+        self._worker.start()
+
+    def solicitar_orden_voz(self, command: Mapping[str, object], text: str) -> None:
+        self.cola.put(("voice_command", (command, text)))
+
+    def _ejecutar_orden_voz(self, command: Mapping[str, object]) -> None:
+        try:
+            from modules.music_module.music_commands.models import MusicCommand
+
+            if not isinstance(command, Mapping):
+                raise TypeError("La orden de voz no tiene un formato válido")
+            kind = command.get("kind")
+            action = command.get("action")
+            argument = command.get("argument", "")
+            if kind != "order" or not isinstance(action, str) or not isinstance(argument, str):
+                raise ValueError("La orden de voz no es ejecutable")
+            mapping = {
+                "volume": ("volume", argument),
+                "volume_up": ("volume_up", ""),
+                "volume_down": ("volume_down", ""),
+                "pause": ("pause", ""),
+                "resume": ("resume", ""),
+                "next": ("skip", ""),
+                "previous": ("previous", ""),
+                "stop": ("stop", ""),
+                "queue_open": ("queue_list", ""),
+                "queue_close": ("queue_close", ""),
+                "queue_clear": ("queue_clear", ""),
+                "player_show": ("player_show", ""),
+                "player_hide": ("player_hide", ""),
+                "music_settings": ("settings_help", ""),
+                "music_play": ("play", argument),
+                "music_queue": ("queue", argument),
+                "music_personalized": ("play_personalized", ""),
+            }
+            selected = mapping.get(action)
+            if selected is None:
+                raise ValueError(f"Orden de voz no soportada: {action}")
+            music_command = MusicCommand(selected[0], selected[1])
+            sender = self.enviar_comando_musica or self.al_enviar
+            sender(music_command, self.mostrar_notificacion)
+        except Exception as error:
+            log_process(
+                "interface.chat_ui",
+                f"No se pudo ejecutar la orden de voz: "
+                f"{type(error).__name__}: {error}",
+                status="ERROR",
+            )
+            self.mostrar_notificacion(f"No pude ejecutar la orden: {error}")
+
+    def solicitar_ocultar_cola_musica(self) -> None:
+        """Oculta el panel completo de ajustes desde el hilo de Tk."""
+        self.cola.put(("close_music_queue", None))
+
+    def solicitar_mostrar_ajustes_musica(self) -> None:
+        self.cola.put(("open_music_settings", None))
+
+    def actualizar_estado_voz(self, status: Mapping[str, object]) -> None:
+        self.cola.put(("voice_status", dict(status)))
+
     def solicitar_mostrar_reproductor_musica(self) -> None:
         """Encola la apertura del reproductor para ejecutarla en el hilo de Tk."""
         self.cola.put(("open_music_player", None))
@@ -1050,6 +1175,24 @@ class ChatUI:
 
     def _cerrar_ajustes_musica(self) -> None:
         self._dialogo_ajustes_musica = None
+
+    def mostrar_ajustes_voz(self) -> None:
+        dialog = getattr(self, "_dialogo_ajustes_voz", None)
+        if dialog is not None and dialog.window.winfo_exists():
+            dialog.window.lift()
+            dialog.window.focus_force()
+            return
+        from modules.interface.voice_settings_dialog import VoiceSettingsDialog
+
+        self._dialogo_ajustes_voz = VoiceSettingsDialog(
+            self.root,
+            colors=self.tema.colors,
+            font_family=self.preferencias["font_family"],
+            font_scale=self.preferencias["font_scale"],
+            on_close=lambda: setattr(self, "_dialogo_ajustes_voz", None),
+            settings_setter=self.voice_settings_setter,
+            test_provider=self.voice_test_provider,
+        )
 
     def _enviar_comando_musica_ajustes(
         self,
@@ -1124,14 +1267,20 @@ class ChatUI:
             font_style=self.preferencias["font_style"],
             corner_scale=self.preferencias["music_player_corner_scale"],
             always_on_top=self.preferencias["music_player_always_on_top"],
+            locked=self.preferencias.get("music_player_locked", False),
             position=self._posicion_guardada_reproductor_musica(),
             on_position_change=self._guardar_posicion_reproductor_musica,
+            on_locked_change=self._guardar_bloqueo_reproductor_musica,
             window_geometry_manager=getattr(
                 self,
                 "_window_geometry_manager",
                 None,
             ),
         )
+
+    def _guardar_bloqueo_reproductor_musica(self, locked: bool) -> None:
+        self.preferencias["music_player_locked"] = locked
+        self._programar_guardado()
 
     def _reproductor_musica_visible(self) -> bool:
         player = self._dialogo_musica
@@ -1172,7 +1321,7 @@ class ChatUI:
             else:
                 dialog.hide()
                 self.mostrar_notificacion(
-                    "Reproductor oculto. Usa Ajustes de música para mostrarlo."
+                    "Reproductor oculto."
                 )
             return True
 
@@ -2526,6 +2675,9 @@ class ChatUI:
         settings_dialog = getattr(self, "_dialogo_ajustes_musica", None)
         if settings_dialog is not None:
             settings_dialog.close()
+        voice_dialog = getattr(self, "_dialogo_ajustes_voz", None)
+        if voice_dialog is not None:
+            voice_dialog.close()
 
     def mostrar(self, fragmento: str) -> None:
         """Encola un fragmento de respuesta para actualizar la ventana."""
@@ -2565,11 +2717,16 @@ class ChatUI:
             except Exception as error:
                 self.cola.put(("cancel_error", str(error)))
 
-    def _ejecutar(self, texto: str) -> None:
+    def _ejecutar(self, texto: str, source: str = "text") -> None:
         """Invoca el callback de conversación desde el hilo de trabajo."""
         log_process("interface.chat_ui", "Hilo de respuesta iniciado", status="RUN")
         try:
-            self.al_enviar(texto, self.mostrar)
+            callback = (
+                self.mostrar
+                if source != "voice"
+                else self.mostrar
+            )
+            self.al_enviar(texto, callback, source=source)
         except Exception as error:
             if self._generacion_cancelada:
                 log_process(
@@ -2701,16 +2858,6 @@ class ChatUI:
             parent=self.root,
         ):
             return
-        self.ocupado = True
-        self._actualizar_estado_botones()
-        self._worker = threading.Thread(
-            target=self._borrar_conversacion_guardada,
-            args=(conversation_id,),
-            daemon=True,
-        )
-        self._worker.start()
-
-    def _borrar_conversacion_guardada(self, conversation_id: str) -> None:
         try:
             if self.borrar_conversacion is None:
                 raise RuntimeError("No está conectado el historial de conversaciones")
@@ -2981,10 +3128,67 @@ class ChatUI:
                             self._agregar_mensaje("assistant", message)
                 elif tipo == "open_music_queue":
                     self.mostrar_cola_musica()
+                elif tipo == "voice_input":
+                    texto = str(dato).strip()
+                    if texto:
+                        self._iniciar_mensaje_voz(texto)
+                elif tipo == "voice_command":
+                    if not isinstance(dato, tuple) or len(dato) != 2:
+                        raise TypeError("El evento de orden de voz no es válido")
+                    command, texto = dato
+                    if not isinstance(command, Mapping) or not isinstance(texto, str):
+                        raise TypeError("El contenido de la orden de voz no es válido")
+                    self._agregar_mensaje(
+                        "user",
+                        f"🎙 {texto}",
+                        auto_scroll=self.preferencias["scroll_on_user_message"],
+                    )
+                    if command.get("kind") == "clarification":
+                        clarification = command.get("clarification")
+                        if not isinstance(clarification, str) or not clarification:
+                            raise ValueError("La aclaración de voz está vacía")
+                        self._agregar_mensaje("assistant", clarification)
+                    else:
+                        threading.Thread(
+                            target=self._ejecutar_orden_voz,
+                            args=(command,),
+                            name="thania-voice-command",
+                            daemon=True,
+                        ).start()
+                elif tipo == "close_music_queue":
+                    dialog = getattr(self, "_dialogo_ajustes_musica", None)
+                    if dialog is not None and dialog.window.winfo_exists():
+                        dialog.window.withdraw()
+                elif tipo == "open_music_settings":
+                    self.mostrar_ajustes_musica()
+                elif tipo == "voice_status":
+                    dialog = getattr(self, "_dialogo_ajustes_voz", None)
+                    button = getattr(self, "boton_ajustes_voz", None)
+                    state = str(dato.get("state", "")) if isinstance(dato, Mapping) else ""
+                    labels = {
+                        "listening": "🎙  Voz: escuchando",
+                        "processing": "🎙  Voz: procesando",
+                        "loading": "🎙  Voz: cargando modelo",
+                        "testing": "🎙  Voz: probando",
+                        "no_microphone": "🎙  Voz: sin micrófono",
+                        "error": "🎙  Voz: error",
+                        "no_activation": "🎙  Voz: sin activación",
+                        "paused": "🎙  Ajustes de voz",
+                    }
+                    if button is not None:
+                        button.configure(text=labels.get(state, "🎙  Ajustes de voz"))
+                    if (
+                        dialog is not None
+                        and dialog.window.winfo_exists()
+                        and isinstance(dato, Mapping)
+                    ):
+                        dialog.set_voice_status(dato)
                 elif tipo == "open_music_player":
                     self._manejar_comando_reproductor("/player show")
                 elif tipo == "hide_music_player":
-                    self._manejar_comando_reproductor("/player hide")
+                    dialog = getattr(self, "_dialogo_musica", None)
+                    if dialog is not None and dialog.window.winfo_exists():
+                        dialog.hide()
                 elif tipo == "inicio_completado":
                     self._iniciando = False
                     self.entrada.configure(state=tk.NORMAL)

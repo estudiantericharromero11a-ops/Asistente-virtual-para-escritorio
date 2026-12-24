@@ -49,8 +49,10 @@ class MusicPlayerDialog:
         font_style: str = "Normal",
         corner_scale: int = 2,
         always_on_top: bool = True,
+        locked: bool = False,
         position: tuple[int, int] | None = None,
         window_geometry_manager: WindowGeometryManager | None = None,
+        on_locked_change: Callable[[bool], None] | None = None,
     ) -> None:
         self._get_state = get_state
         self._send_command = send_command
@@ -59,6 +61,8 @@ class MusicPlayerDialog:
         self._on_close = on_close
         self._on_position_change = on_position_change
         self._always_on_top = always_on_top
+        self._locked = locked
+        self._on_locked_change = on_locked_change
         self._position = position
         self._drag_origin: tuple[int, int, int, int] | None = None
         self._drag_bounds: tuple[int, int, int, int] | None = None
@@ -172,6 +176,31 @@ class MusicPlayerDialog:
             if enabled and self._visible:
                 self.window.after_idle(self._apply_topmost)
 
+    def toggle_locked(self) -> None:
+        self._locked = not self._locked
+        self._update_pin_button()
+        if self._on_locked_change is not None:
+            self._on_locked_change(self._locked)
+
+    def set_locked(self, locked: bool) -> None:
+        if not isinstance(locked, bool):
+            raise TypeError("El estado fijado debe ser booleano.")
+        self._locked = locked
+        self._update_pin_button()
+
+    def _update_pin_button(self) -> None:
+        button = getattr(self, "pin_button", None)
+        if button is None:
+            return
+        button.configure(
+            text="📌",
+            fg=(
+                self._colors["primary"]
+                if getattr(self, "_locked", False)
+                else self._colors["text"]
+            ),
+        )
+
     def _schedule_topmost_restore(self, event: tk.Event) -> None:
         if (
             self._always_on_top
@@ -212,7 +241,7 @@ class MusicPlayerDialog:
             widget.bind("<ButtonRelease-1>", self._finish_drag, add="+")
 
     def _start_drag(self, event: tk.Event) -> None:
-        if self._closed:
+        if self._closed or self._locked:
             return
         self._drag_origin = (
             event.x_root,
@@ -336,7 +365,11 @@ class MusicPlayerDialog:
         self.cover.bind("<Configure>", self._draw_cover)
 
         details = self._frame(player, background="surface_alt")
-        details.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        details.pack(
+            side=tk.LEFT,
+            fill=tk.BOTH,
+            expand=True,
+        )
         self.title_label = self._label(
             details,
             "Nada reproduciéndose",
@@ -375,7 +408,6 @@ class MusicPlayerDialog:
             size=9,
         )
         self.duration_label.pack(side=tk.RIGHT)
-
         self.progress = tk.Canvas(
             details,
             height=14,
@@ -392,6 +424,15 @@ class MusicPlayerDialog:
         controls = self._frame(details, background="surface_alt")
         controls.pack(anchor=tk.CENTER, pady=(0, 2))
         control_padding = {"padx": 3, "pady": 1}
+        self.pin_button = self._button(
+            controls,
+            "📌",
+            self.toggle_locked,
+            size=22,
+            width=2,
+        )
+        self.pin_button.grid(row=1, column=1, **control_padding)
+        self._update_pin_button()
         self.favorite_button = self._button(
             controls,
             "♡",
@@ -441,7 +482,7 @@ class MusicPlayerDialog:
             lambda: self._send_command("no recomiendes esta canción"),
             size=28,
         )
-        self.not_recommend_button.grid(row=0, column=6, **control_padding)
+        self.not_recommend_button.grid(row=1, column=5, **control_padding)
         self.ban_artist_button = self._button(
             controls,
             " ",
@@ -473,7 +514,7 @@ class MusicPlayerDialog:
             self._toggle_repeat,
             size=28,
         )
-        self.repeat_button.grid(row=1, column=7, **control_padding)
+        self.repeat_button.grid(row=0, column=6, **control_padding)
 
         volume_row = self._frame(controls, background="surface_alt")
         volume_row.grid(
@@ -582,6 +623,22 @@ class MusicPlayerDialog:
                 activeforeground=self._colors["primary_dark"],
                 disabledforeground=self._colors["muted"],
                 font=self._font(17 if size < 45 else 22, bold=True),
+            )
+        pin_button = getattr(self, "pin_button", None)
+        if pin_button is not None:
+            pin_button.configure(
+                fg=(
+                    self._colors["primary"]
+                    if getattr(self, "_locked", False)
+                    else self._colors["text"]
+                )
+            )
+        if hasattr(self, "ban_artist_button"):
+            self.ban_artist_button.configure(
+                fg=self._colors["text"],
+                bg=self._colors["surface_alt"],
+                activebackground=self._colors["surface_alt"],
+                activeforeground=self._colors["primary_dark"],
             )
         if hasattr(self, "repeat_button"):
             self.repeat_button.configure(

@@ -36,6 +36,12 @@ protección de las canciones añadidas por la persona pertenecen al módulo de
 música: el controlador musical asigna y conserva esos datos, mientras que Core
 solo valida y despacha las solicitudes y respuestas genéricas.
 
+El ciclo de vida conserva el contrato de carga bajo demanda. La música se
+mantiene activa mientras haya reproducción, cola, búsquedas o una sesión
+pendiente; la voz solo inicia su trabajador si la escucha está habilitada.
+Los módulos que consultan estado de otro módulo deben hacerlo por
+`Core.dispatch`, sin acoplar sus tipos internos.
+
 ## Ejemplo mínimo
 
 ```python

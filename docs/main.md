@@ -6,8 +6,8 @@ las fábricas diferidas de módulos.
 
 ## Secuencia de inicio
 
-1. Crea `Core(idle_timeout=120)` y registra fábricas para `memoria`, `ia` y
-   `musica`; registrar las fábricas no importa ni construye los adaptadores
+1. Crea `Core(idle_timeout=120)` y registra fábricas para `memoria`, `ia`,
+   `musica` y `voz`; registrar las fábricas no importa ni construye los adaptadores
    funcionales.
 2. Llama a `core.start()` y crea la ventana Tk con una bienvenida fija.
 3. En segundo plano, `application.bootstrap` inicia el servidor Ollama y lo
@@ -70,6 +70,12 @@ Los identificadores de módulo y evento son cadenas sensibles a mayúsculas:
 `memoria`, `ia`, `musica`, `chat.chunk`, `music.enqueue`, `music.pause`,
 `music.resume`, `music.stop` y `music.volume`.
 Los nombres y payloads deben coincidir con los emitidos por los módulos.
+
+El módulo `voz` se activa bajo demanda, carga su reconocedor local cuando se
+habilita la escucha y entrega las frases aceptadas a la interfaz. Las órdenes
+claras pueden ejecutarse por el parser local; las frases conversacionales se
+envían al flujo de chat. No se procesa ninguna transcripción que no pase la
+activación por nombre/apodos.
 
 El lanzador importa `ChatUI`, pero esta documentación no describe la
 implementación de `interface`. Tkinter, Ollama y el servidor local de Ollama

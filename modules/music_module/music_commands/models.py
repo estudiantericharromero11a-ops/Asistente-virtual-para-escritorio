@@ -8,6 +8,8 @@ MusicCommandAction = Literal[
     "play_personalized",
     "player_show",
     "player_hide",
+    "queue_close",
+    "queue_open",
     "unsupported",
     "settings_help",
     "play_artist",
