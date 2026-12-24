@@ -11,6 +11,7 @@ from modules.voice_module.audio_filter import (
     enumerate_physical_input_devices,
 )
 from modules.voice_module.settings import (
+    VOICE_ENROLLMENT_PHRASES,
     VoiceSettings,
     load_voice_settings,
     save_voice_settings,
@@ -28,12 +29,16 @@ class VoiceSettingsDialog:
         on_close: Callable[[], None],
         settings_setter: Callable[[Mapping[str, object]], object] | None = None,
         test_provider: Callable[[], object] | None = None,
+        biometric_provider: Callable[[], object] | None = None,
+        biometric_setter: Callable[[Mapping[str, object]], object] | None = None,
     ) -> None:
         self._colors = dict(colors)
         self._font_family = font_family
         self._font_scale = font_scale
         self._settings_setter = settings_setter
         self._test_provider = test_provider
+        self._biometric_provider = biometric_provider
+        self._biometric_setter = biometric_setter
         self._on_close = on_close
         self.settings = load_voice_settings()
         self._level = 0.0
@@ -137,6 +142,12 @@ class VoiceSettingsDialog:
         self.vad_min_speech_ms = tk.IntVar(
             value=self.settings.vad_min_speech_ms
         )
+        self.biometric_enabled = tk.BooleanVar(
+            value=self.settings.biometric_enabled
+        )
+        self.biometric_threshold = tk.DoubleVar(
+            value=self.settings.biometric_threshold
+        )
         tk.Checkbutton(
             section,
             text="Escuchar órdenes con el nombre de activación",
@@ -168,6 +179,217 @@ class VoiceSettingsDialog:
             variable=self.noise_strength,
             showvalue=True,
         ).pack(fill=tk.X, padx=12, pady=(0, 8))
+
+        biometric = tk.LabelFrame(frame, text="Identidad vocal")
+        biometric.pack(fill=tk.X, padx=24, pady=(0, 12), ipady=8)
+        tk.Checkbutton(
+            biometric,
+            text="Activar identificación de hablantes",
+            variable=self.biometric_enabled,
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(8, 3))
+        tk.Label(
+            biometric,
+            text="Solo se aceptan voces registradas.",
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(3, 3))
+        tk.Label(
+            biometric,
+            text="Sensibilidad de reconocimiento",
+            anchor="w",
+        ).pack(fill=tk.X, padx=12)
+        tk.Scale(
+            biometric,
+            from_=0.50,
+            to=0.95,
+            resolution=0.01,
+            orient=tk.HORIZONTAL,
+            variable=self.biometric_threshold,
+            showvalue=True,
+        ).pack(fill=tk.X, padx=12, pady=(0, 8))
+
+        tk.Label(
+            biometric,
+            text="Registrar propietario (requiere consentimiento explícito)",
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(8, 3))
+        tk.Label(
+            biometric,
+            text="Frases de calibración:",
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(3, 2))
+        self.enrollment_phrases = tk.Label(
+            biometric,
+            text="\n".join(
+                f"{index}. {phrase}"
+                for index, phrase in enumerate(
+                    VOICE_ENROLLMENT_PHRASES,
+                    start=1,
+                )
+            ),
+            anchor="w",
+            justify=tk.LEFT,
+            wraplength=620,
+        )
+        self.enrollment_phrases.pack(
+            fill=tk.X,
+            padx=12,
+            pady=(0, 6),
+        )
+        self.enrollment_phrase = tk.Label(
+            biometric,
+            text="La frase activa aparecerá aquí durante el registro.",
+            anchor="w",
+            justify=tk.LEFT,
+            wraplength=620,
+        )
+        self.enrollment_phrase.pack(
+            fill=tk.X,
+            padx=12,
+            pady=(0, 6),
+        )
+        tk.Label(
+            biometric,
+            text="Nombre del propietario",
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(3, 2))
+        self.owner_name = tk.StringVar()
+        ttk.Entry(biometric, textvariable=self.owner_name).pack(
+            fill=tk.X,
+            padx=12,
+            pady=(0, 5),
+        )
+        self.owner_consent = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            biometric,
+            text="Autorizo el procesamiento biométrico local",
+            variable=self.owner_consent,
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(0, 5))
+        tk.Label(
+            biometric,
+            text="PIN del propietario (4 a 64 caracteres)",
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(3, 2))
+        self.owner_pin = tk.StringVar()
+        ttk.Entry(
+            biometric,
+            textvariable=self.owner_pin,
+            show="*",
+        ).pack(fill=tk.X, padx=12, pady=(0, 5))
+        tk.Button(
+            biometric,
+            text="Registrar propietario",
+            command=self.start_owner_enrollment,
+        ).pack(fill=tk.X, padx=12, pady=(0, 8))
+
+        tk.Label(
+            biometric,
+            text="Registrar usuario autorizado",
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(8, 3))
+        tk.Label(
+            biometric,
+            text="Nombre del usuario autorizado",
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(3, 2))
+        self.authorized_name = tk.StringVar()
+        ttk.Entry(biometric, textvariable=self.authorized_name).pack(
+            fill=tk.X,
+            padx=12,
+            pady=(0, 5),
+        )
+        tk.Label(
+            biometric,
+            text="PIN del propietario que autoriza el registro",
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(3, 2))
+        self.authorized_owner_pin = tk.StringVar()
+        ttk.Entry(
+            biometric,
+            textvariable=self.authorized_owner_pin,
+            show="*",
+        ).pack(fill=tk.X, padx=12, pady=(0, 5))
+        tk.Button(
+            biometric,
+            text="Registrar usuario autorizado",
+            command=self.start_authorized_enrollment,
+        ).pack(fill=tk.X, padx=12, pady=(0, 8))
+
+        self.profile_list = tk.Listbox(
+            biometric,
+            height=5,
+            exportselection=False,
+        )
+        self.profile_list.pack(fill=tk.X, padx=12, pady=(8, 5))
+        self.profile_list.bind(
+            "<<ListboxSelect>>",
+            self._select_biometric_profile,
+        )
+        tk.Button(
+            biometric,
+            text="Actualizar perfiles",
+            command=self.refresh_biometric_profiles,
+        ).pack(fill=tk.X, padx=12, pady=(0, 8))
+        self.profile_id = tk.StringVar()
+        ttk.Entry(
+            biometric,
+            textvariable=self.profile_id,
+        ).pack(fill=tk.X, padx=12, pady=(0, 5))
+        tk.Label(
+            biometric,
+            text="PIN del propietario para gestionar el perfil",
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(3, 2))
+        self.profile_owner_pin = tk.StringVar()
+        ttk.Entry(
+            biometric,
+            textvariable=self.profile_owner_pin,
+            show="*",
+        ).pack(fill=tk.X, padx=12, pady=(0, 5))
+        self.permission_music = tk.BooleanVar(value=True)
+        self.permission_volume = tk.BooleanVar(value=True)
+        self.permission_controls = tk.BooleanVar(value=True)
+        self.permission_memory = tk.BooleanVar(value=False)
+        self.permission_admin = tk.BooleanVar(value=False)
+        self.permission_delete = tk.BooleanVar(value=False)
+        for text, variable in (
+            ("Reproducir música", self.permission_music),
+            ("Controlar volumen", self.permission_volume),
+            ("Controles musicales", self.permission_controls),
+            ("Acceder a memoria personal", self.permission_memory),
+            ("Administrar usuarios", self.permission_admin),
+            ("Eliminar información", self.permission_delete),
+        ):
+            tk.Checkbutton(
+                biometric,
+                text=text,
+                variable=variable,
+                anchor="w",
+            ).pack(fill=tk.X, padx=12)
+        tk.Button(
+            biometric,
+            text="Guardar permisos",
+            command=self.save_biometric_permissions,
+        ).pack(fill=tk.X, padx=12, pady=(5, 5))
+        tk.Button(
+            biometric,
+            text="Suspender/Reactivar perfil",
+            command=self.toggle_biometric_profile,
+        ).pack(fill=tk.X, padx=12, pady=(0, 5))
+        tk.Button(
+            biometric,
+            text="Eliminar perfil biométrico",
+            command=self.delete_biometric_profile,
+        ).pack(fill=tk.X, padx=12, pady=(0, 8))
+        self.biometric_status = tk.Label(
+            biometric,
+            text="Sin perfiles consultados.",
+            anchor="w",
+            justify=tk.LEFT,
+            wraplength=620,
+        )
+        self.biometric_status.pack(fill=tk.X, padx=12, pady=(0, 8))
         tk.Label(
             section,
             text="Umbral de detección de voz",
@@ -299,6 +521,7 @@ class VoiceSettingsDialog:
         self.status.pack(fill=tk.X, padx=24, pady=(0, 18))
 
         self.apply_theme(colors)
+        self.window.after(150, self.refresh_biometric_profiles)
 
     def refresh_devices(self) -> None:
         labels: list[str] = []
@@ -374,6 +597,8 @@ class VoiceSettingsDialog:
             monitor_volume=int(self.monitor_volume.get()),
             vad_threshold=float(self.vad_threshold.get()),
             vad_min_speech_ms=int(self.vad_min_speech_ms.get()),
+            biometric_enabled=bool(self.biometric_enabled.get()),
+            biometric_threshold=float(self.biometric_threshold.get()),
         )
         save_voice_settings(settings)
         if self._settings_setter is not None:
@@ -391,10 +616,151 @@ class VoiceSettingsDialog:
                     "monitor_volume": settings.monitor_volume,
                     "vad_threshold": settings.vad_threshold,
                     "vad_min_speech_ms": settings.vad_min_speech_ms,
+                    "biometric_enabled": settings.biometric_enabled,
+                    "biometric_threshold": settings.biometric_threshold,
                 }
             )
         self.status.configure(
             text="Escucha activada" if settings.listening else "Escucha desactivada"
+        )
+
+    def _biometric_action(self, action: str, **payload: object) -> None:
+        if self._biometric_setter is None:
+            self.biometric_status.configure(
+                text="Administración biométrica no disponible."
+            )
+            return
+        try:
+            self._biometric_setter({"action": action, **payload})
+            self.biometric_status.configure(
+                text="Solicitud biométrica enviada."
+            )
+        except Exception as error:
+            self.biometric_status.configure(
+                text=f"No pude completar la solicitud: {error}"
+            )
+
+    def start_owner_enrollment(self) -> None:
+        name = self.owner_name.get().strip()
+        if not name or not self.owner_consent.get():
+            self.biometric_status.configure(
+                text="Indica el nombre y autoriza el procesamiento."
+            )
+            return
+        self._biometric_action(
+            "biometric_enroll_owner",
+            name=name,
+            consent=True,
+            admin_pin=self.owner_pin.get(),
+        )
+
+    def start_authorized_enrollment(self) -> None:
+        name = self.authorized_name.get().strip()
+        if not name:
+            self.biometric_status.configure(text="Indica el nombre del usuario.")
+            return
+        self._biometric_action(
+            "biometric_enroll_authorized",
+            name=name,
+            owner_pin=self.authorized_owner_pin.get(),
+        )
+
+    def refresh_biometric_profiles(self) -> None:
+        if self._biometric_provider is None:
+            return
+        try:
+            result = self._biometric_provider()
+            profiles = (
+                result.get("profiles", [])
+                if isinstance(result, Mapping)
+                else []
+            )
+            self.profile_list.delete(0, tk.END)
+            self._profile_ids = []
+            self._profile_suspended = {}
+            for profile in profiles:
+                if isinstance(profile, dict):
+                    profile_id = str(profile.get("profile_id", ""))
+                    self._profile_ids.append(profile_id)
+                    self._profile_suspended[profile_id] = bool(
+                        profile.get("suspended")
+                    )
+                    state = "suspendido" if profile.get("suspended") else "activo"
+                    quality = profile.get("quality")
+                    quality_score = (
+                        quality.get("score")
+                        if isinstance(quality, dict)
+                        else None
+                    )
+                    self.profile_list.insert(
+                        tk.END,
+                        (
+                            f"{profile.get('name')} · {profile.get('role')} · "
+                            f"{state} · calidad "
+                            f"{float(quality_score or 0):.2f} · "
+                            f"actualizado {profile.get('updated_at', '')[:10]}"
+                        ),
+                    )
+            self.biometric_status.configure(
+                text=f"{len(profiles)} perfiles biométricos."
+            )
+        except Exception as error:
+            self.biometric_status.configure(
+                text=f"No pude consultar perfiles: {error}"
+            )
+
+    def _select_biometric_profile(self, _event: tk.Event) -> None:
+        selection = self.profile_list.curselection()
+        if not selection:
+            return
+        index = selection[0]
+        if 0 <= index < len(getattr(self, "_profile_ids", [])):
+            self.profile_id.set(self._profile_ids[index])
+
+    def save_biometric_permissions(self) -> None:
+        profile_id = self.profile_id.get().strip()
+        if not profile_id:
+            self.biometric_status.configure(text="Indica el ID del perfil.")
+            return
+        self._biometric_action(
+            "biometric_set_permissions",
+            profile_id=profile_id,
+            owner_pin=self.profile_owner_pin.get(),
+            permissions={
+                "music_play": bool(self.permission_music.get()),
+                "music_volume": bool(self.permission_volume.get()),
+                "music_controls": bool(self.permission_controls.get()),
+                "personal_memory": bool(self.permission_memory.get()),
+                "manage_users": bool(self.permission_admin.get()),
+                "delete_information": bool(self.permission_delete.get()),
+            },
+        )
+
+    def toggle_biometric_profile(self) -> None:
+        profile_id = self.profile_id.get().strip()
+        if not profile_id:
+            self.biometric_status.configure(text="Indica el ID del perfil.")
+            return
+        self._biometric_action(
+            "biometric_suspend",
+            profile_id=profile_id,
+            suspended=not getattr(
+                self,
+                "_profile_suspended",
+                {},
+            ).get(profile_id, False),
+            owner_pin=self.profile_owner_pin.get(),
+        )
+
+    def delete_biometric_profile(self) -> None:
+        profile_id = self.profile_id.get().strip()
+        if not profile_id:
+            self.biometric_status.configure(text="Indica el ID del perfil.")
+            return
+        self._biometric_action(
+            "biometric_delete",
+            profile_id=profile_id,
+            owner_pin=self.profile_owner_pin.get(),
         )
 
     def test_microphone(self) -> None:
@@ -438,8 +804,22 @@ class VoiceSettingsDialog:
             "no_microphone": "Sin micrófono",
             "error": "Error de reconocimiento",
             "no_activation": "Sin activación",
+            "enrollment": "Registro biométrico",
+            "biometric_enrolled": "Perfil biométrico creado",
+            "no_identity": "Hablante no reconocido",
+            "permission_denied": "Permiso denegado",
         }
         self.status.configure(text=message or labels.get(state, "Pausado"))
+        if state == "enrollment":
+            self.enrollment_phrase.configure(
+                text=message or "Preparando frase de calibración..."
+            )
+        elif state in {"biometric_enrolled", "error"}:
+            self.enrollment_phrase.configure(
+                text=message or "Registro biométrico finalizado."
+            )
+        if state == "biometric_enrolled":
+            self.refresh_biometric_profiles()
 
     def apply_theme(
         self,

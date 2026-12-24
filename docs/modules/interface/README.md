@@ -136,6 +136,13 @@ monitoreo de voz a tiempo real y prueba de micrófono. La opción visible se
 llama **Monitorear voz a tiempo real** y usa el volumen de monitorización
 propio; no cambia el volumen maestro ni el volumen de VLC.
 
+La sección **Identidad vocal** permite registrar el propietario con
+consentimiento explícito, registrar usuarios autorizados mediante el PIN del
+propietario, consultar perfiles y calidad, ajustar sensibilidad, configurar
+permisos, suspender/reactivar perfiles y eliminar datos biométricos. El
+registro muestra frases de prueba y procesa el audio localmente sin guardar
+grabaciones originales.
+
 ## Reproductor compacto
 
 El reproductor flotante conserva posición y opciones visuales. Puede fijarse

@@ -177,6 +177,17 @@ def main() -> None:
                 "voz",
                 ModuleRequest("test_microphone"),
             ),
+            voice_biometric_provider=lambda: core.dispatch(
+                "voz",
+                ModuleRequest("biometric_status"),
+            ).payload,
+            voice_biometric_setter=lambda payload: core.dispatch(
+                "voz",
+                ModuleRequest(
+                    str(payload.get("action", "")),
+                    payload,
+                ),
+            ),
         )
         chat_ui_ref["value"] = chat_ui
         router.set_music_queue_requested_callback(

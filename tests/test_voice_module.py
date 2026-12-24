@@ -260,6 +260,19 @@ class VoiceModuleTests(unittest.TestCase):
         self.assertEqual(command.kind, "clarification")
         self.assertIn("abrir", command.clarification)
 
+    def test_misheard_player_commands_are_corrected(self) -> None:
+        cases = {
+            "Cierra, Reulctor de música": "player_hide",
+            "Sierra, El Reproductor de música": "player_hide",
+            "Áveri, El Reproductor de música": "player_show",
+            "Áveri, el reproductor de música": "player_show",
+        }
+        for phrase, action in cases.items():
+            with self.subTest(phrase=phrase):
+                command = parse_voice_command(phrase)
+                self.assertEqual(command.kind, "order")
+                self.assertEqual(command.action, action)
+
     def test_titles_are_not_converted_to_numbers(self) -> None:
         command = parse_voice_command(
             "agrega setenta porciento de ricardo arjona"

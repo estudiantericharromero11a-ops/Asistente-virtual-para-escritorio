@@ -198,7 +198,11 @@ def fuzzy_correct(text: str, vocabulary: tuple[str, ...]) -> str:
     corrected = []
     known = {normalize_voice_text(item) for item in vocabulary}
     for word in words:
-        token = normalize_voice_text(word)
+        token = normalize_voice_text(word).strip(" ,;:.!?")
+        alias = _FUZZY_COMMAND_ALIASES.get(token)
+        if alias is not None:
+            corrected.append(alias)
+            continue
         if token in known:
             corrected.append(word)
             continue
@@ -210,6 +214,16 @@ def fuzzy_correct(text: str, vocabulary: tuple[str, ...]) -> str:
         )
         corrected.append(matches[0] if matches else word)
     return " ".join(corrected)
+
+
+_FUZZY_COMMAND_ALIASES = {
+    "averi": "abre",
+    "aberi": "abre",
+    "abri": "abre",
+    "reulctor": "reproductor",
+    "reuctor": "reproductor",
+    "reproducto": "reproductor",
+}
 
 
 _COMMAND_VOCABULARY = (

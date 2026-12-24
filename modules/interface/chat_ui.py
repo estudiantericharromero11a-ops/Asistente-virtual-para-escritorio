@@ -161,6 +161,10 @@ class ChatUI:
             Callable[[Mapping[str, object]], object] | None
         ) = None,
         voice_test_provider: Callable[[], object] | None = None,
+        voice_biometric_provider: Callable[[], object] | None = None,
+        voice_biometric_setter: (
+            Callable[[Mapping[str, object]], object] | None
+        ) = None,
     ) -> None:
         """Crea la ventana, sus controles y la conversación inicial.
 
@@ -198,6 +202,8 @@ class ChatUI:
         self.enviar_comando_musica = enviar_comando_musica
         self.voice_settings_setter = voice_settings_setter
         self.voice_test_provider = voice_test_provider
+        self.voice_biometric_provider = voice_biometric_provider
+        self.voice_biometric_setter = voice_biometric_setter
         self.detener_generacion = detener_generacion
         self.iniciar_generacion = iniciar_generacion
         self.music_state_provider = music_state_provider
@@ -1192,6 +1198,8 @@ class ChatUI:
             on_close=lambda: setattr(self, "_dialogo_ajustes_voz", None),
             settings_setter=self.voice_settings_setter,
             test_provider=self.voice_test_provider,
+            biometric_provider=self.voice_biometric_provider,
+            biometric_setter=self.voice_biometric_setter,
         )
 
     def _enviar_comando_musica_ajustes(

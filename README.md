@@ -38,6 +38,8 @@ Actualmente disponible:
 - Registro de actividad y etapas del proceso en consola.
 - Entrada de voz local activada por «Thania», con ajustes de micrófono,
   idioma, TTS, VAD y monitorización de voz a tiempo real.
+- Identificación local de hablantes con perfiles biométricos cifrados,
+  permisos por usuario y segundo factor para acciones críticas.
 
 Capacidades mostradas en la interfaz pero todavía no implementadas:
 
@@ -164,6 +166,12 @@ entradas loopback/sistema, prueba de micrófono y **Monitorear voz a tiempo
 real** con volumen independiente. Cuando hay música activa, aumenta el umbral
 de voz y descarta eco coincidente con título o artista, salvo controles
 explícitos como «Thania pausa» o «stop».
+
+La identificación biométrica está desactivada hasta que el propietario
+registre explícitamente su voz. SpeechBrain ECAPA genera embeddings locales;
+no se conservan grabaciones originales. Los perfiles se cifran en SQLite y
+los permisos se aplican por separado. Una coincidencia de voz no autoriza
+acciones administrativas: esas acciones exigen el PIN del propietario.
 
 Ejemplos:
 

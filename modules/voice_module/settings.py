@@ -8,6 +8,15 @@ from pathlib import Path
 from core.process_log import log_process
 
 
+VOICE_ENROLLMENT_PHRASES = (
+    "Thania, abre la cola de canciones.",
+    "Richard utiliza el asistente para escuchar música.",
+    "La casa tiene ventanas, luces y puertas abiertas.",
+    "Quiero reproducir Too Sweet y controlar el volumen.",
+    "Siguiente canción, pausa, reanuda y detente.",
+)
+
+
 @dataclass(frozen=True)
 class VoiceSettings:
     microphone: str = "default"
@@ -22,6 +31,9 @@ class VoiceSettings:
     monitor_volume: int = 70
     vad_threshold: float = 0.35
     vad_min_speech_ms: int = 180
+    biometric_enabled: bool = False
+    biometric_threshold: float = 0.85
+    allow_unknown_conversation: bool = False
 
 
 def voice_settings_path() -> Path:
@@ -51,6 +63,18 @@ def validate_voice_settings(value: object) -> dict[str, object]:
     vad_min_speech_ms = value.get(
         "vad_min_speech_ms",
         defaults.vad_min_speech_ms,
+    )
+    biometric_enabled = value.get(
+        "biometric_enabled",
+        defaults.biometric_enabled,
+    )
+    biometric_threshold = value.get(
+        "biometric_threshold",
+        defaults.biometric_threshold,
+    )
+    allow_unknown_conversation = value.get(
+        "allow_unknown_conversation",
+        defaults.allow_unknown_conversation,
     )
     if not isinstance(microphone, str) or len(microphone) > 256:
         raise ValueError("El micrófono no es válido")
@@ -98,6 +122,16 @@ def validate_voice_settings(value: object) -> dict[str, object]:
         or not 100 <= vad_min_speech_ms <= 1000
     ):
         raise ValueError("La duración mínima de voz debe estar entre 100 y 1000 ms")
+    if not isinstance(biometric_enabled, bool):
+        raise ValueError("La identificación biométrica debe ser booleana")
+    if (
+        isinstance(biometric_threshold, bool)
+        or not isinstance(biometric_threshold, (int, float))
+        or not 0.0 <= float(biometric_threshold) <= 1.0
+    ):
+        raise ValueError("El umbral biométrico debe estar entre 0 y 1")
+    if not isinstance(allow_unknown_conversation, bool):
+        raise ValueError("La conversación desconocida debe ser booleana")
     aliases = []
     seen: set[str] = set()
     reserved_aliases = {
@@ -130,6 +164,9 @@ def validate_voice_settings(value: object) -> dict[str, object]:
         "monitor_volume": monitor_volume,
         "vad_threshold": float(vad_threshold),
         "vad_min_speech_ms": vad_min_speech_ms,
+        "biometric_enabled": biometric_enabled,
+        "biometric_threshold": float(biometric_threshold),
+        "allow_unknown_conversation": allow_unknown_conversation,
     }
 
 

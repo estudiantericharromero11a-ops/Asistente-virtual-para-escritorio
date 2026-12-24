@@ -6,6 +6,8 @@ python-vlc
 librosa>=0.11.0
 imageio-ffmpeg>=0.6.0
 faster-whisper>=1.1
+speechbrain>=1.1.2
+cryptography>=42
 sounddevice>=0.5
 numpy>=1.26
 pyttsx3>=2.90

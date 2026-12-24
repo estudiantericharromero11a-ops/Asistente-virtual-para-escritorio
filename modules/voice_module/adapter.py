@@ -8,6 +8,7 @@ from dataclasses import replace
 
 from core.contracts import ModuleRequest, ModuleResponse
 from core.process_log import log_process
+from .biometric import IdentityResult, SpeakerIdentityService
 from .audio_filter import (
     human_speech_detected,
     is_playback_echo,
@@ -20,11 +21,11 @@ from .parser import (
     strip_wake_word,
 )
 from .settings import (
+    VOICE_ENROLLMENT_PHRASES,
     VoiceSettings,
     load_voice_settings,
     save_voice_settings,
 )
-
 
 class VoiceModule:
     module_id = "voz"
@@ -35,14 +36,18 @@ class VoiceModule:
         status_callback: Callable[[dict[str, object]], None] | None = None,
         command_callback: Callable[[VoiceCommand, str], None] | None = None,
         music_state_provider: Callable[[], dict[str, object]] | None = None,
+        biometric_service: SpeakerIdentityService | None = None,
     ) -> None:
         self._utterance_callback = utterance_callback
         self._status_callback = status_callback
         self._command_callback = command_callback
         self._music_state_provider = music_state_provider
+        self._biometric_service = biometric_service or SpeakerIdentityService()
         self._settings = load_voice_settings()
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
+        self._enrollment_worker: threading.Thread | None = None
+        self._enrollment_stop_event = threading.Event()
         self._last_utterance: tuple[str, float] | None = None
         self._confirm_deadline: float = 0.0
 
@@ -59,10 +64,15 @@ class VoiceModule:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._enrollment_stop_event.set()
         worker = self._worker
         if worker is not None and worker.is_alive():
             worker.join(timeout=1)
         self._worker = None
+        enrollment_worker = self._enrollment_worker
+        if enrollment_worker is not None and enrollment_worker.is_alive():
+            enrollment_worker.join(timeout=1)
+        self._enrollment_worker = None
 
     def set_settings(self, settings: VoiceSettings) -> None:
         previous = self._settings
@@ -73,6 +83,8 @@ class VoiceModule:
             previous.microphone != settings.microphone
             or previous.language != settings.language
             or previous.monitor_enabled != settings.monitor_enabled
+            or previous.biometric_enabled != settings.biometric_enabled
+            or previous.biometric_threshold != settings.biometric_threshold
         )
         if settings.listening and worker_running and input_changed:
             self.stop()
@@ -320,6 +332,7 @@ class VoiceModule:
                     "Escuchando; dime «Thania».",
                 )
                 return
+            identity = self._identify_audio(audio)
             segments, info = model.transcribe(
                 audio,
                 language=language,
@@ -341,7 +354,7 @@ class VoiceModule:
             if not text:
                 self._publish_status("listening", 0, "Escuchando; dime «Thania».")
                 return
-            self._handle_transcription(text)
+            self._handle_transcription(text, identity)
         except Exception as error:
             log_process(
                 "voice.recognition",
@@ -421,7 +434,11 @@ class VoiceModule:
             )
             return audio
 
-    def _handle_transcription(self, text: str) -> None:
+    def _handle_transcription(
+        self,
+        text: str,
+        identity: IdentityResult | None = None,
+    ) -> None:
         remainder = strip_wake_word(text, aliases=self._settings.aliases)
         if remainder is None:
             if not self._is_explicit_control(text):
@@ -475,6 +492,48 @@ class VoiceModule:
                     "",
                 )
             return
+        command = parse_voice_command(remainder)
+        if self._settings.biometric_enabled:
+            if identity is None:
+                identity = IdentityResult(
+                    None,
+                    "",
+                    "unknown",
+                    0,
+                    "Sin identidad biométrica.",
+                    "unknown",
+                )
+            if not identity.recognized:
+                log_process(
+                    "voice.identity",
+                    "Orden descartada: solo se aceptan voces registradas.",
+                    status="WARN",
+                )
+                self._publish_status(
+                    "no_identity",
+                    0,
+                    "Solo se aceptan voces registradas.",
+                )
+                return
+            action = command.action or "general"
+            if (
+                identity.recognized
+                and not self._biometric_service.authorize(
+                    identity,
+                    action,
+                )
+            ):
+                log_process(
+                    "voice.identity",
+                    f"Permiso denegado para '{action}'.",
+                    status="WARN",
+                )
+                self._publish_status(
+                    "permission_denied",
+                    0,
+                    "No tienes permiso para esa acción.",
+                )
+                return
         now = time.monotonic()
         key = normalize_voice_text(remainder)
         if self._last_utterance is not None:
@@ -494,7 +553,6 @@ class VoiceModule:
                     "sí" if key in {"si", "sí", "yes"} else "no"
                 )
             return
-        command = parse_voice_command(remainder)
         if command.kind in {"order", "clarification"}:
             log_process(
                 "voice.command",
@@ -528,6 +586,36 @@ class VoiceModule:
             return {}
         return state if isinstance(state, dict) else {}
 
+    def _identify_audio(self, audio: object) -> IdentityResult:
+        if not self._settings.biometric_enabled:
+            return IdentityResult(
+                None,
+                "",
+                "unknown",
+                0,
+                "Identificación biométrica desactivada.",
+                "unknown",
+            )
+        try:
+            return self._biometric_service.identify(
+                audio,
+                threshold=self._settings.biometric_threshold,
+            )
+        except Exception as error:
+            log_process(
+                "voice.identity",
+                f"No se pudo identificar al hablante: {error}",
+                status="ERROR",
+            )
+            return IdentityResult(
+                None,
+                "",
+                "unknown",
+                0,
+                "Identificación no disponible.",
+                "unknown",
+            )
+
     def handle(self, request: ModuleRequest, emit: object) -> ModuleResponse:
         if request.action == "get_settings":
             return ModuleResponse({
@@ -544,6 +632,11 @@ class VoiceModule:
                     "monitor_volume": self._settings.monitor_volume,
                     "vad_threshold": self._settings.vad_threshold,
                     "vad_min_speech_ms": self._settings.vad_min_speech_ms,
+                    "biometric_enabled": self._settings.biometric_enabled,
+                    "biometric_threshold": self._settings.biometric_threshold,
+                    "allow_unknown_conversation": (
+                        self._settings.allow_unknown_conversation
+                    ),
                 }
             })
         if request.action == "set_settings":
@@ -573,6 +666,15 @@ class VoiceModule:
                 vad_min_speech_ms=int(
                     settings_value.get("vad_min_speech_ms", 180)
                 ),
+                biometric_enabled=bool(
+                    settings_value.get("biometric_enabled", False)
+                ),
+                biometric_threshold=float(
+                    settings_value.get("biometric_threshold", 0.85)
+                ),
+                allow_unknown_conversation=bool(
+                    settings_value.get("allow_unknown_conversation", False)
+                ),
                 aliases=tuple(
                     alias
                     for alias in settings_value.get("aliases", ("Thania",))
@@ -591,6 +693,122 @@ class VoiceModule:
                 raise TypeError("Los interruptores de voz deben ser booleanos")
             self.set_settings(settings)
             return ModuleResponse({"handled": True})
+        if request.action == "biometric_status":
+            return ModuleResponse({
+                "profiles": self._biometric_service.list_profiles(),
+                "enabled": self._settings.biometric_enabled,
+                "threshold": self._settings.biometric_threshold,
+            })
+        if request.action == "biometric_enroll_owner":
+            samples = request.payload.get("samples")
+            if not isinstance(samples, (list, tuple)):
+                self._start_enrollment(
+                    role="owner",
+                    name=str(request.payload.get("name", "")),
+                    consent=request.payload.get("consent") is True,
+                    admin_pin=str(request.payload.get("admin_pin", "")),
+                )
+                return ModuleResponse({"handled": True, "async": True})
+            result = self._biometric_service.enroll_owner(
+                name=str(request.payload.get("name", "")),
+                samples=self._payload_samples(request.payload),
+                consent=request.payload.get("consent") is True,
+                admin_pin=str(request.payload.get("admin_pin", "")),
+            )
+            return ModuleResponse({
+                "handled": True,
+                "profile": result.profile.public(),
+                "consistency": result.consistency,
+            })
+        if request.action == "biometric_enroll_authorized":
+            samples = request.payload.get("samples")
+            if not isinstance(samples, (list, tuple)):
+                self._start_enrollment(
+                    role="authorized",
+                    name=str(request.payload.get("name", "")),
+                    owner_pin=str(request.payload.get("owner_pin", "")),
+                )
+                return ModuleResponse({"handled": True, "async": True})
+            result = self._biometric_service.enroll_authorized(
+                name=str(request.payload.get("name", "")),
+                samples=self._payload_samples(request.payload),
+                owner_pin=str(request.payload.get("owner_pin", "")),
+                permissions=request.payload.get("permissions"),
+            )
+            return ModuleResponse({
+                "handled": True,
+                "profile": result.profile.public(),
+                "consistency": result.consistency,
+            })
+        if request.action == "biometric_set_permissions":
+            permissions = request.payload.get("permissions")
+            if not isinstance(permissions, dict):
+                raise TypeError("Los permisos deben ser un objeto.")
+            self._biometric_service.set_permissions(
+                profile_id=str(request.payload.get("profile_id", "")),
+                permissions=permissions,
+                owner_pin=str(request.payload.get("owner_pin", "")),
+            )
+            return ModuleResponse({"handled": True})
+        if request.action == "biometric_update":
+            result = self._biometric_service.update_profile(
+                profile_id=str(request.payload.get("profile_id", "")),
+                samples=self._payload_samples(request.payload),
+                owner_pin=str(request.payload.get("owner_pin", "")),
+            )
+            return ModuleResponse({
+                "handled": True,
+                "profile": result.profile.public(),
+                "consistency": result.consistency,
+            })
+        if request.action == "biometric_suspend":
+            self._biometric_service.suspend(
+                profile_id=str(request.payload.get("profile_id", "")),
+                suspended=request.payload.get("suspended") is True,
+                owner_pin=str(request.payload.get("owner_pin", "")),
+            )
+            return ModuleResponse({"handled": True})
+        if request.action == "biometric_delete":
+            self._biometric_service.delete_profile(
+                profile_id=str(request.payload.get("profile_id", "")),
+                owner_pin=str(request.payload.get("owner_pin", "")),
+            )
+            return ModuleResponse({"handled": True})
+        if request.action == "biometric_identify":
+            audio = self._payload_audio(request.payload)
+            identity = self._biometric_service.identify(
+                audio,
+                threshold=self._settings.biometric_threshold,
+            )
+            return ModuleResponse({
+                "handled": True,
+                "identity": {
+                    "profile_id": identity.profile_id,
+                    "name": identity.name,
+                    "role": identity.role,
+                    "confidence": identity.confidence,
+                    "reason": identity.reason,
+                    "pad_status": identity.pad_status,
+                },
+            })
+        if request.action == "biometric_verify":
+            audio = self._payload_audio(request.payload)
+            identity = self._biometric_service.verify(
+                str(request.payload.get("profile_id", "")),
+                audio,
+                threshold=self._settings.biometric_threshold,
+            )
+            return ModuleResponse({
+                "handled": True,
+                "identity": {
+                    "profile_id": identity.profile_id,
+                    "name": identity.name,
+                    "role": identity.role,
+                    "confidence": identity.confidence,
+                    "reason": identity.reason,
+                    "pad_status": identity.pad_status,
+                },
+            })
         if request.action == "process_text":
             text = request.payload.get("text")
             if not isinstance(text, str):
@@ -615,6 +833,124 @@ class VoiceModule:
             worker.start()
             return ModuleResponse({"handled": True})
         raise ValueError(f"Acción de voz no soportada: {request.action}")
+
+    def _payload_audio(self, payload: dict[str, object]) -> object:
+        audio = payload.get("audio")
+        if not isinstance(audio, (list, tuple)):
+            raise TypeError("El audio biométrico debe ser una lista.")
+        return audio
+
+    def _payload_samples(self, payload: dict[str, object]) -> list[object]:
+        samples = payload.get("samples")
+        if not isinstance(samples, (list, tuple)):
+            raise TypeError("Las muestras biométricas deben ser una lista.")
+        return list(samples)
+
+    def _start_enrollment(
+        self,
+        *,
+        role: str,
+        name: str,
+        consent: bool = False,
+        admin_pin: str = "",
+        owner_pin: str = "",
+    ) -> None:
+        if self._enrollment_worker is not None and self._enrollment_worker.is_alive():
+            raise RuntimeError("Ya hay un registro biométrico en curso.")
+        self._enrollment_stop_event.clear()
+        self._enrollment_worker = threading.Thread(
+            target=self._enrollment_loop,
+            args=(role, name, consent, admin_pin, owner_pin),
+            name="thania-voice-enrollment",
+            daemon=True,
+        )
+        self._enrollment_worker.start()
+
+    def _enrollment_loop(
+        self,
+        role: str,
+        name: str,
+        consent: bool,
+        admin_pin: str,
+        owner_pin: str,
+    ) -> None:
+        try:
+            import numpy as np
+            import sounddevice as sd
+
+            selected = self._settings.microphones or (
+                self._settings.microphone,
+            )
+            resolved = resolve_physical_input_devices(sd, selected)
+            stream = sd.InputStream(
+                device=resolved[0],
+                samplerate=16000,
+                channels=1,
+                dtype="int16",
+                blocksize=1600,
+            )
+            stream.start()
+            samples: list[np.ndarray] = []
+            try:
+                for index, phrase in enumerate(
+                    VOICE_ENROLLMENT_PHRASES,
+                    start=1,
+                ):
+                    if self._enrollment_stop_event.is_set():
+                        return
+                    self._publish_status(
+                        "enrollment",
+                        0,
+                        (
+                            f"Muestra {index}/{len(VOICE_ENROLLMENT_PHRASES)}: "
+                            f"{phrase}"
+                        ),
+                    )
+                    time.sleep(1.0)
+                    chunks = []
+                    for _ in range(30):
+                        if self._enrollment_stop_event.is_set():
+                            return
+                        data, overflow = stream.read(1600)
+                        if not overflow:
+                            chunks.append(
+                                np.asarray(data, dtype=np.float32).reshape(-1)
+                                / 32768.0
+                            )
+                    samples.append(np.concatenate(chunks))
+            finally:
+                stream.stop()
+                stream.close()
+            if role == "owner":
+                result = self._biometric_service.enroll_owner(
+                    name=name,
+                    samples=samples,
+                    consent=consent,
+                    admin_pin=admin_pin,
+                )
+            else:
+                result = self._biometric_service.enroll_authorized(
+                    name=name,
+                    samples=samples,
+                    owner_pin=owner_pin,
+                )
+            self._publish_status(
+                "biometric_enrolled",
+                1,
+                f"Perfil biométrico creado: {result.profile.name}.",
+            )
+            log_process(
+                "voice.biometric",
+                f"Perfil biométrico registrado: {result.profile.name}",
+                status="OK",
+            )
+        except Exception as error:
+            self._publish_status("error", 0, str(error))
+            log_process(
+                "voice.biometric",
+                f"No se pudo registrar el perfil: {error}",
+                status="ERROR",
+            )
 
     def _test_microphone(self) -> None:
         try:
